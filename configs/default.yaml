@@ -81,6 +81,7 @@
   },
   "capture": {"pipeline": {"pipeline_version": "v1"}, "predict": {"use_layout_detection": true, "use_queues": false}},
   "mining": {
+    "filter_mode": "legacy",
     "target": "paddle",
     "teachers": ["oxr", "ovis"],
     "judge": "jev",

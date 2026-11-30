@@ -211,6 +211,8 @@ glyphstack stop all --port 8520            # 命令行卸载全部模型
 
 点 **应用到本批次** 更新质控台的筛选与复核队列。设置保存在该批次的 `review.sqlite`，直接复用已保存的 OCR 和 Jev 结果。**恢复运行时阈值** 可预览初始策略，再点应用即可恢复。后续命令行批次的默认值由 `configs/import.yaml` 管理。
 
+在 **筛选模式** 中可选 **三模型 CE–Jev**。它用 Paddle、OXR 和 Ovis 的两两距离找难例，用独立教师近似共识、数字与结构检查及 Jev 分差确定可自动出标的区域。应用后可在 **导出 → CE 难例参考标签 JSONL** 下载。原有加权规则是默认模式。新批次可在 YAML 设置 `mining.filter_mode: ce`，完成后自动写出 `production/hard_gt.jsonl`。批次试算和导出复用已有候选。
+
 ## 复核与导出
 
 完整批次会自动在 `production/training/` 生成 SFT 和 GRPO 数据。直接使用 `sft_train.jsonl` 或 `grpo_train.jsonl` 训练，对应的 `*_val.jsonl` 使用输入中标为 val 的样本。`training_manifest.jsonl` 逐条列出实际入集的裁图、文档、页、区域、采用模型、标签和来源；`production/selected.jsonl` 保留所有区域的自动择优结果。批次完成日志和 Studio 总览显示训练与验证条数。后续在 Studio 改选或驳回后，可重新导出以更新训练数据。

@@ -132,6 +132,24 @@ rsi-ocr evaluate runs/omni-pilot/benchmark/evidence.jsonl \
 
 抽样按文档类型分层，`--table-pages` 为表格页预留名额。省略 `--regions-per-task` 可跑所选页面的全部区域。标注和页面来自固定版本的 OmniDocBench。按可识别的文件名前缀分组，匿名页沿用各自的页面标识。标注裁图的文字 CER、数字一致性、表格规范化 TEDS/TEDS-S 和数字单元格准确率用于区域识别对比。表格先用本项目的解析器统一成单元格树，分数适用于同批区域比较。参考标注单独写入 `references.jsonl`，评测样本标记为 `benchmark` 并排除在训练导出之外。先在 `calibration` 分区核对阈值，再看 `holdout`。评测报告在同一审核预算下比较均匀抽样、教师最大分歧和完整挖掘排序。[OmniDocBench](https://huggingface.co/datasets/opendatalab/OmniDocBench)
 
+### CE–Jev 筛选回放
+
+```bash
+rsi-ocr filter-ce runs/omni-pilot/benchmark/evidence.jsonl --out runs/omni-pilot/ce-replay
+rsi-ocr evaluate runs/omni-pilot/benchmark/evidence.jsonl \
+  runs/omni-pilot/input/references.jsonl --out runs/omni-pilot/ce-holdout \
+  --partition holdout --budget 15 --ce
+```
+
+`filter-ce` 只读取识别证据，输出排序后的 `ce_review.jsonl` 和可自动出标的 `hard_gt.jsonl`。`evaluate --ce` 另外读取参考标注，分别报告 Paddle 错误命中数、候选可修复数和实际出标质量。可用 Studio 试调，或在 YAML 的 `mining.ce` 下覆盖以下试跑值。
+
+| 阈值 | 文字 | 表格 |
+| --- | ---: | ---: |
+| Paddle CE 下限 | `text_target: 0.02` | `table_target: 0.03` |
+| 教师近似共识距离上限 | `text_consensus: 0.02` | `table_consensus: 0.05` |
+
+`judge_min: 0.90` 是参考转录的最低 Jev 分，`judge_margin: 0.05` 是参考转录相对 Paddle 和实质不同候选的最低分差，`target_low_judge: 0.45` 是 Paddle 低分触发值。关键数字或表格结构冲突会单独触发难例。实时批次可配置 `strong_teacher` 和 `strong_budget`，按需追加盲读后复判。自动参考标签包含支持教师、Jev 判定、裁图哈希和阈值。等预算比较见 `report.json` 中的 `strategies`，自动出标统计见 `ce.by_task`。
+
 需要验证 Paddle 原页采集时，给 `run_local.py` 追加 `--pages runs/omni-pilot/input/pages.jsonl`，结果写入 `capture/` 与 `production/`。真实裁图可在质控页面回放。工作台优先使用已记录的区域框。对缺少坐标的历史裁图，只有与原页高相似度且唯一匹配时才显示定位框。日志按服务写入输出目录，在同一目录用 `--stage paddle|oxr|ovis|jev` 可重跑指定服务。
 
 给普通生产批次做事后评测时，将 `evaluate` 的输入换为该批次的 `production/evidence.jsonl` 和区域参考标注文件，指定 `--partition all` 即可评测没有分区标记的数据。`cases.jsonl` 的 `selection_gt` 给出自动选择、最近候选（含并列）及双方的 CER 或 TEDS。`report.json` 汇总具有参考标注的区域数、可比较区域数和命中数。无自动结果的区域也会列在逐例报告中。

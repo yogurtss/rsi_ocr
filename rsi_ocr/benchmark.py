@@ -10,7 +10,8 @@ from urllib.parse import quote
 from urllib.request import urlopen
 
 from .formats import NUMBER, edit_distance, normalize, table_cells, table_metrics
-from .mining import stored_selection
+from .ce import assess_ce, ce_settings, evidence_policy
+from .mining import classify, stored_selection
 from .store import atomic_output, digest, json_text, read_rows, write_rows
 
 OMNI_REVISION = "aa1ee96d106dbe53d0ae59474d75c6e6d9b53fec"
@@ -243,12 +244,15 @@ def reference_metrics(row, reference, text_cer=0.02, table_teds=0.95):
     return result
 
 
-def evaluate(evidence_path, reference_path, output, budget, partition, text_cer=0.02, table_teds=0.95):
+def evaluate(evidence_path, reference_path, output, budget, partition, text_cer=0.02, table_teds=0.95, *, ce_policy=None):
     references = {region_key(row): row for row in read_rows(reference_path)}
     evaluated = []
     details = []
     summary_path = evidence_path.with_name("summary.json")
     policy = json.loads(summary_path.read_bytes())["mining"] if summary_path.is_file() else None
+    if ce_policy is not None:
+        ce_policy = evidence_policy(evidence_path, ce_policy)
+        settings = ce_settings(ce_policy)
     documents = set()
     excluded_operations = 0
     unmatched = 0
@@ -274,15 +278,21 @@ def evaluate(evidence_path, reference_path, output, budget, partition, text_cer=
         target_error = not metrics[row["target_alias"]]["correct"]
         repairable = target_error and any(result["correct"] for alias, result in metrics.items()
                                           if alias != row["target_alias"])
-        distances = [model["distance_to_target"] for model in row["models"].values()
-                     if "distance_to_target" in model]
+        distances = [model["distance_to_target"] for alias, model in row["models"].items()
+                     if alias != row.get("ce_only_teacher") and "distance_to_target" in model]
+        baseline = classify(row["models"][row["target_alias"]], row["signals"], policy) if (
+            policy and policy.get("filter_mode") == "ce") else row
         detail.update(target_error=target_error, repairable=repairable, disagreement=max(distances, default=0),
-                      priority=row["priority"], hard_case=row["hard_case"])
+                      priority=baseline["priority"], hard_case=baseline["hard_case"])
+        if ce_policy is not None:
+            ce = assess_ce(row, ce_policy, settings)
+            detail["ce"] = ce["ce"] | {"hard_case": ce["hard_case"], "priority": ce["priority"], "reasons": ce["reasons"]}
         evaluated.append(detail)
 
     if not details:
         raise ValueError(f"no matched, evaluable cases in partition {partition!r}")
     strategies = {}
+    ce_summary = {}
     for task in ("all", "text", "table"):
         rows = [row for row in evaluated if task == "all" or row["task"] == task]
         count = min(budget, len(rows))
@@ -291,14 +301,26 @@ def evaluate(evidence_path, reference_path, output, budget, partition, text_cer=
             "disagreement": sorted(rows, key=lambda row: (-row["disagreement"], row["case_id"])),
             "full": sorted(rows, key=lambda row: (not row["hard_case"], -(row["priority"] or 0), row["case_id"])),
         }
+        if ce_policy is not None:
+            flagged = [row for row in rows if row["ce"]["hard_case"]]
+            ordered["ce"] = sorted(flagged, key=lambda row: (-row["ce"]["priority"], row["case_id"]))
+            labels = [row for row in flagged if row["ce"]["status"] == "accepted"]
+            ce_summary[task] = {
+                "flagged": len(flagged), "errors_flagged": sum(row["target_error"] for row in flagged),
+                "labels": len(labels),
+                "correct_labels": sum(row["models"][row["ce"]["model_alias"]]["correct"] for row in labels),
+                "correct_repairs": sum(row["target_error"] and row["models"][row["ce"]["model_alias"]]["correct"]
+                                       for row in labels),
+            }
         metrics = {}
         for name, ranking in ordered.items():
             top = ranking[:count]
+            reviewed = len(top)
             errors = sum(row["target_error"] for row in top)
             repairable = sum(row["repairable"] for row in top)
             total_errors = sum(row["target_error"] for row in rows)
-            metrics[name] = {"reviewed": count, "errors_found": errors, "repairable": repairable,
-                             "precision": errors / count if count else None,
+            metrics[name] = {"reviewed": reviewed, "errors_found": errors, "repairable": repairable,
+                             "precision": errors / reviewed if reviewed else None,
                              "error_recall": errors / total_errors if total_errors else None,
                              "repairable_share": repairable / errors if errors else None}
         strategies[task] = metrics
@@ -322,6 +344,8 @@ def evaluate(evidence_path, reference_path, output, budget, partition, text_cer=
               "unmatched": unmatched, "text_cer_threshold": text_cer, "table_teds_threshold": table_teds,
               "model_metrics": model_summary, "strategies": strategies}
     report["selection_gt"] = selection_summary([item["selection_gt"] for item in details])
+    if ce_policy is not None:
+        report["ce"] = {"thresholds": settings, "by_task": ce_summary}
     write_rows(output / "cases.jsonl", details)
     with atomic_output(output / "report.json") as temporary:
         temporary.write_text(json_text(report), encoding="utf-8")

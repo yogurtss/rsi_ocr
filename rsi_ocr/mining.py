@@ -3,6 +3,7 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from itertools import combinations, islice
 from pathlib import Path
 
+from .ce import assess_ce, ce_settings, filter_mode, hard_gt_record
 from .formats import NUMBER, normalize, similarity, table_cells, table_html, table_metrics
 from .service import Service
 from .store import Cache, atomic_output, digest, json_text, read_rows, write_rows
@@ -180,7 +181,8 @@ def stored_selection(row, policy):
     if policy and (not selection or reasons.intersection({"no_scored_output", "judge_disabled", "low_score",
                                                           "all_precheck_rejected"})
                    or (selection.get("prob_yes") is not None and selection["prob_yes"] <= policy["low_judge"])):
-        return choose_transcription(row["models"], row["target_alias"], policy, row["task"])
+        models = {alias: model for alias, model in row["models"].items() if alias != row.get("ce_only_teacher")}
+        return choose_transcription(models, row["target_alias"], policy, row["task"])
     if selection and selection.get("status") == "needs_check" and selection.get("model_alias"):
         return {**selection, "status": "selected"}
     return selection
@@ -219,7 +221,7 @@ class Miner:
         case_id = digest(json_text([case["doc_id"], case["page_id"], case["region_id"], task, image_hash]).encode())
         target = self.policy["target"]
         readers = [target, *self.policy["teachers"]] if previous is None else [self.policy["strong_teacher"]]
-        inputs = {} if previous is None else previous["models"]
+        inputs = {} if previous is None else previous["models"].copy()
         for alias in readers:
             spec = self.models[alias]
             if task not in spec["tasks"]:
@@ -335,6 +337,7 @@ def warm(config, manifest, output, alias, check_cancelled=None, resume=None, rep
 def mine(config, manifest, output, cached_readers=False, check_cancelled=None, resume=None, report_work=None):
     output.mkdir(parents=True, exist_ok=True)
     policy = config["mining"]
+    ce = ce_settings(policy) if filter_mode(policy) == "ce" else None
     miner = Miner(config, Cache(output / "cache.sqlite"), manifest.parent)
     if judge := policy.get("judge"):
         miner.services[judge].resume = resume
@@ -348,6 +351,12 @@ def mine(config, manifest, output, cached_readers=False, check_cancelled=None, r
         if report_work and initial is None:
             report_work(policy.get("judge") or "mine", row["doc_id"], started=True)
         result = miner.run(row, initial)
+        if ce is not None:
+            result.update(assess_ce(result, policy, ce))
+            if initial is not None:
+                for key in ("selection", "signals", "proposals"):
+                    result[key] = initial[key]
+                result["ce_only_teacher"] = policy["strong_teacher"]
         if report_work and initial is None:
             failed = any(model.get("judge", {}).get("status") in
                          {"service_error", "forward_error", "render_error", "encode_error"}
@@ -367,10 +376,19 @@ def mine(config, manifest, output, cached_readers=False, check_cancelled=None, r
             row["audit_probability"] = policy["audit_rate"]
             key = digest(f'{policy["audit_seed"]}:{row["case_id"]}'.encode())
             row["audit_sample"] = int(key[:16], 16) / 2**64 < policy["audit_rate"]
-        if policy.get("strong_teacher") and policy.get("strong_budget", 0):
-            candidates = [row for row in select(rows, policy) if row["hard_case"] and not any(
-                item["recommended"] for item in row["proposals"]
-            ) and row["task"] in miner.models[policy["strong_teacher"]]["tasks"]]
+        strong = policy.get("strong_teacher")
+        if (strong in miner.models and strong not in [policy["target"], *policy["teachers"]]
+                and policy.get("strong_budget", 0) and (ce is None or policy.get("judge"))):
+            candidates = [row for row in select(rows, policy) if row["hard_case"]
+                          and row["task"] in miner.models[strong]["tasks"]]
+            if ce is None:
+                candidates = [row for row in candidates if not any(item["recommended"] for item in row["proposals"])]
+            else:
+                candidates = sorted(
+                    (row for row in candidates if row["ce"]["status"] == "needs_review"
+                     and row["ce"]["blocked"] != ["judge_unavailable"]),
+                    key=lambda row: (-row["priority"], row["case_id"]),
+                )
             chosen = candidates[:policy["strong_budget"]]
             enriched = pool.map(lambda row: score_region(row, row), chosen)
             updates = {row["case_id"]: row for row in enriched}
@@ -396,6 +414,11 @@ def mine(config, manifest, output, cached_readers=False, check_cancelled=None, r
                "mining": policy,
                "services": {alias: {key: spec[key] for key in ("model", "revision")}
                             for alias, spec in miner.models.items()}}
+    if ce is not None:
+        labels = [record for row in rows if (record := hard_gt_record(row, row, ce))]
+        write_rows(output / "hard_gt.jsonl", labels)
+        summary["hard_gt"] = len(labels)
+        summary["mining"] = {**policy, "ce": ce}
     from .training import batch_labels, write_training
 
     evidence = {row["case_id"]: row for row in rows}

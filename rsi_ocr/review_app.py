@@ -25,6 +25,7 @@ from PIL import Image
 from pydantic import BaseModel, Field
 
 from rsi_ocr.benchmark import reference_comparison, reference_metrics, region_key, selection_summary
+from rsi_ocr.ce import assess_ce, ce_settings, filter_mode, hard_gt_record, measure_ce
 from rsi_ocr.mining import FIXED_RULES, automatic_label, stored_selection, classify, select, selected_result
 from rsi_ocr.formats import table_cells, table_metrics
 from rsi_ocr.store import digest, json_text, write_rows
@@ -232,6 +233,10 @@ def evidence_row(stream, entry):
     for key in ("selection", "reasons", "priority", "hard_case", "target_operational_error"):
         if key in entry:
             row[key] = entry[key]
+    if "ce" in entry:
+        row["ce"] = entry["ce"]
+    else:
+        row.pop("ce", None)
     return row
 
 
@@ -250,7 +255,7 @@ def read_batch(run, evaluation, title, report=None):
         target = row["models"][row["target_alias"]]
         entry = {key: row[key] for key in ("case_id", "doc_id", "page_id", "region_id", "task", "image", "page_image",
                  "image_sha256", "split", "priority", "reasons", "audit_sample", "hard_case", "signals",
-                 "target_operational_error", "selection") if key in row}
+                 "target_operational_error", "selection", "ce") if key in row}
         entry["selection"] = stored_selection(row, summary.get("mining"))
         entry["_offset"] = offset
         entry["valid_target"] = bool(target.get("label"))
@@ -332,28 +337,72 @@ class FixedRules(BaseModel):
     judge_precheck_reject: bool = True
 
 
+class CEThresholds(BaseModel):
+    text_target: float | None = Field(None, ge=0, le=1)
+    table_target: float | None = Field(None, ge=0, le=1)
+    text_consensus: float | None = Field(None, ge=0, le=1)
+    table_consensus: float | None = Field(None, ge=0, le=1)
+    judge_min: float | None = Field(None, ge=0, le=1)
+    judge_margin: float | None = Field(None, ge=0, le=1)
+    target_low_judge: float | None = Field(None, ge=0, le=1)
+
+
 class Thresholds(BaseModel):
     low_judge: float = Field(ge=0, le=1)
     disagreement: float = Field(ge=0, le=1)
     judge_gain: float = Field(ge=0, le=1)
     fixed_rules: FixedRules | None = None
+    filter_mode: Literal["legacy", "ce"] | None = None
+    ce: CEThresholds | None = None
 
 
 def threshold_values(policy):
     values = {key: policy[key] for key in ("low_judge", "disagreement", "judge_gain")}
     values["fixed_rules"] = {key: policy.get("fixed_rules", {}).get(key, True) for key in FIXED_RULES}
+    values.update(filter_mode=filter_mode(policy), ce=ce_settings(policy))
     return values
 
 
+def batch_ce_measurements(batch, policy):
+    if "ce_measurements" not in batch:
+        measurements = {}
+        with evidence_stream(batch) as stream:
+            for entry in batch["rows"].values():
+                row = evidence_row(stream, entry)
+                models = {alias: {key: model[key] for key in ("family", "status", "judge") if key in model}
+                          for alias, model in row["models"].items()}
+                measurements[entry["case_id"]] = (
+                    {"task": row["task"], "target_alias": row["target_alias"], "models": models},
+                    measure_ce(row, policy),
+                )
+        batch["ce_measurements"] = measurements
+    return batch["ce_measurements"]
+
+
 def project_batch(batch, thresholds):
-    policy = {**batch["summary"]["mining"], **thresholds}
+    original = batch["summary"]["mining"]
+    policy = {**original, **thresholds, "ce": {**original.get("ce", {}), **thresholds.get("ce", {})}}
+    use_ce = filter_mode(policy) == "ce"
+    settings = ce_settings(policy)
+    measurements = batch_ce_measurements(batch, policy) if use_ce else {}
     rows = {}
     for key, row in batch["rows"].items():
-        result = classify(row["target_state"], row["signals"], policy)
-        rows[key] = {**row, **result}
+        if use_ce:
+            inputs, measured = measurements[key]
+            result = assess_ce(inputs, policy, settings, measured)
+        else:
+            result = classify(row["target_state"], row["signals"], policy)
+        entry = {**row, **result}
+        if not use_ce:
+            entry.pop("ce", None)
+        rows[key] = entry
     queue = {row["case_id"] for row in select(rows.values(), policy)}
     summary = {**batch["summary"], "mining": policy, "review": len(queue),
                "hard_cases": sum(row["hard_case"] for row in rows.values())}
+    if use_ce:
+        summary["hard_gt"] = sum(row["ce"]["status"] == "accepted" for row in rows.values())
+    else:
+        summary.pop("hard_gt", None)
     return {**batch, "rows": rows, "queue": queue, "summary": summary}
 
 
@@ -465,14 +514,17 @@ def create_app(run=None, evaluation=None, production=None, library=None, manager
         hard = [row for row in batch["rows"].values() if row["hard_case"]]
         return {"hard": len(hard), "queued": len(batch["queue"]),
                 "by_task": Counter(row["task"] for row in hard),
-                "reasons": Counter(reason for row in hard for reason in row["reasons"])}
+                "reasons": Counter(reason for row in hard for reason in row["reasons"]),
+                "hard_gt": batch["summary"].get("hard_gt")}
 
     @app.put("/api/batches/{batch_id}/policy")
     def apply_policy(batch_id: str, thresholds: Thresholds):
         batch = original_batch(batch_id)
         values = thresholds.model_dump(exclude_none=True)
         with closing(decision_db(batch["path"] / "review.sqlite")) as db, db:
-            if values == threshold_values(batch["summary"]["mining"]):
+            original = threshold_values(batch["summary"]["mining"])
+            effective = {**original, **values, "ce": {**original["ce"], **values.get("ce", {})}}
+            if effective == original:
                 db.execute("DELETE FROM batch_policy WHERE id=1")
             else:
                 db.execute("INSERT OR REPLACE INTO batch_policy VALUES (1, ?)", (json_text(values),))
@@ -656,7 +708,8 @@ def create_app(run=None, evaluation=None, production=None, library=None, manager
                 "SELECT case_id, json_extract(payload, '$.status'), json_extract(payload, '$.model_alias') FROM decisions"
             )}
         metadata = {"summary": batch["summary"], "report": batch["report"], "sources": batch["sources"],
-                    "selection_gt": batch["selection_gt"], "original_thresholds": threshold_values(original["summary"]["mining"])}
+                    "selection_gt": batch["selection_gt"], "original_thresholds": threshold_values(original["summary"]["mining"]),
+                    "active_thresholds": threshold_values(batch["summary"]["mining"])}
         rows = queue_entries(batch, recorded)
         if not stream:
             return JSONResponse({**metadata, "rows": list(rows)})
@@ -810,6 +863,23 @@ def create_app(run=None, evaluation=None, production=None, library=None, manager
         return PlainTextResponse("".join(json_text({key: value for key, value in row.items() if key != "sft"}) + "\n"
                                          for row in records.values()),
                                  headers={"Content-Disposition": f'attachment; filename="review_{stamp}.jsonl"'})
+
+    @app.get("/api/batches/{batch_id}/export/hard-gt")
+    def export_hard_gt(batch_id: str):
+        batch = get_batch(batch_id)
+        policy = batch["summary"]["mining"]
+        if filter_mode(policy) != "ce":
+            raise HTTPException(409, "请先应用 CE–Jev 筛选模式")
+        settings = ce_settings(policy)
+
+        def records():
+            with evidence_stream(batch) as stream:
+                for entry in batch["rows"].values():
+                    if entry["ce"]["status"] == "accepted":
+                        yield json_text(hard_gt_record(evidence_row(stream, entry), entry, settings)) + "\n"
+
+        return StreamingResponse(records(), media_type="application/x-ndjson",
+                                 headers={"Content-Disposition": "attachment; filename=hard_gt.jsonl"})
 
     @app.post("/api/batches/{batch_id}/export/sft/{split}")
     def export_sft(batch_id: str, split: str):

@@ -2,6 +2,7 @@ import argparse
 from pathlib import Path
 
 from .capture import capture_pages
+from .ce import replay_ce
 from .config import load_config, resolve_config
 from .mining import mine, warm
 from .reward import score, validate_weights
@@ -49,6 +50,7 @@ def main(argv=None):
         run.add_argument("--out", type=absolute, required=True)
         if name == "mine":
             run.add_argument("--cached-readers", action="store_true", help="score previously cached OCR responses")
+            run.add_argument("--filter-mode", choices=("legacy", "ce"), help="override mining.filter_mode")
     cache = sub.add_parser("warm", help="cache responses from one OCR service")
     cache.add_argument("alias")
     cache.add_argument("manifest", type=absolute)
@@ -68,6 +70,10 @@ def main(argv=None):
     evaluate.add_argument("--partition", choices=("calibration", "holdout", "all"), default="holdout")
     evaluate.add_argument("--text-cer", type=fraction, default=0.02, help="maximum CER for a correct text result")
     evaluate.add_argument("--table-teds", type=fraction, default=0.95, help="minimum TEDS for a correct table")
+    evaluate.add_argument("--ce", action="store_true", help="also evaluate CE screening and automatic reference labels")
+    ce_filter = sub.add_parser("filter-ce", help="apply CE screening to saved evidence without model requests")
+    ce_filter.add_argument("evidence", type=absolute)
+    ce_filter.add_argument("--out", type=absolute, required=True)
     export = sub.add_parser("export", help="export automatic labels or reviewed decisions to ERNIEKit and ms-swift")
     export.add_argument("evidence", type=absolute)
     export.add_argument("review", type=absolute, nargs="?", help="optional file of explicit review decisions")
@@ -98,11 +104,15 @@ def main(argv=None):
             result = benchmark.prepare_omni(args.dataset, args.out, args.pages, args.download,
                                            table_pages=args.table_pages or 0, regions_per_task=args.regions_per_task)
         else:
+            ce_policy = load_config(args.config)["mining"] if args.ce else None
             result = benchmark.evaluate(args.evidence, args.references, args.out, args.budget, args.partition,
-                                        args.text_cer, args.table_teds)
+                                        args.text_cer, args.table_teds, ce_policy=ce_policy)
         print(json_text(result))
         return 0
     config = load_config(args.config)
+    if args.command == "filter-ce":
+        print(json_text(replay_ce(args.evidence, args.out, config["mining"])))
+        return 0
     if args.command == "serve":
         return serve(config, args.alias, args.sidecar, args.show)
     if args.command == "probe":
@@ -118,6 +128,8 @@ def main(argv=None):
     if args.command == "capture":
         print(capture_pages(config, args.manifest, args.out))
     elif args.command == "mine":
+        if args.filter_mode:
+            config["mining"]["filter_mode"] = args.filter_mode
         print(json_text(mine(config, args.manifest, args.out, args.cached_readers)))
     elif args.command == "warm":
         counts = warm(config, args.manifest, args.out, args.alias)

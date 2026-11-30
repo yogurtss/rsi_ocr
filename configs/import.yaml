@@ -5,6 +5,7 @@ recursive: true                 # 文件夹模式同时处理子目录
 dpi: 144                        # 每页渲染分辨率，增大可提高小字清晰度和内存用量
 port: 8517                      # 独立启动的质控台监听端口
 mining:
+  filter_mode: legacy           # legacy 为原有筛选规则，ce 为三模型共识难例筛选
   fixed_rules:                  # 是否将该信号作为独立难例原因
     numeric_conflict: true      # 任一教师的数字与基线不同
     empty: true                 # 基线返回空转录

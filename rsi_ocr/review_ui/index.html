@@ -23,6 +23,7 @@
       <details id="export-menu" class="export-menu" hidden>
         <summary>导出</summary>
         <div><a id="labels-download">最终标签 JSONL</a><a id="selected-download">区域自动择优结果 JSONL</a><a id="review-download">带时间戳的复核记录</a>
+          <a id="hard-gt-download" hidden>CE 难例参考标签 JSONL</a>
           <button type="button" id="training-download" data-export="train" hidden>SFT 训练集 JSONL</button>
           <button type="button" id="validation-download" data-export="val" hidden>SFT 验证集 JSONL</button></div>
       </details>
@@ -138,11 +139,19 @@
     <div id="settings-empty" class="settings-empty">导入一个已完成的批次，即可用实际样本试调阈值。 <button id="settings-import">导入结果</button></div>
     <div id="tuning" class="tuning" hidden>
       <output class="mobile-preview" id="mobile-preview"></output>
-      <section class="tuning-panel"><h3>判定阈值</h3><p>点击流程节点可定位规则。拖动滑块或输入数值试算。一条样本可命中多条规则。</p>
-        <div id="threshold-controls"></div>
-        <h4 class="rules-heading">独立触发规则</h4><p>开启后，命中任一项即可判为难例。关闭后，样本仍按其余规则和分数判断。</p>
-        <div id="fixed-switches"></div>
-        <details class="fixed-rules"><summary>入队与排序</summary><p>数字冲突仍参与加权排序；空转录和无效格式的排序优先级为 1。运行异常单列。审核队列沿用本批次的抽检、配额与裁图去重。</p></details>
+      <section class="tuning-panel"><h3>判定阈值</h3>
+        <label for="filter-mode">筛选模式</label>
+        <select id="filter-mode"><option value="legacy">原有加权规则</option><option value="ce">三模型 CE–Jev</option></select>
+        <div id="legacy-controls">
+          <p>点击流程节点可定位规则。拖动滑块或输入数值试算。</p>
+          <div id="threshold-controls"></div>
+          <h4 class="rules-heading">独立触发规则</h4><p>开启后，命中任一项即可判为难例。关闭后，样本仍按其余规则和分数判断。</p>
+          <div id="fixed-switches"></div>
+          <details class="fixed-rules"><summary>入队与排序</summary><p>数字冲突仍参与加权排序；空转录和无效格式的排序优先级为 1。运行异常单列。审核队列沿用本批次的抽检、配额与裁图去重。</p></details>
+        </div>
+        <div id="ce-controls" hidden><p>用三模型 CE 找 Paddle 异常，结合独立教师共识和 Jev 出标。试算复用本批次已有候选。</p>
+          <div id="ce-thresholds"></div>
+        </div>
       </section>
       <section class="preview-panel"><h3>筛选预览</h3><div id="preview-counts" aria-live="polite"></div>
         <p id="preview-status" role="status"></p>

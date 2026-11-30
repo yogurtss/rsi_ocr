@@ -17,6 +17,13 @@ const reasons = {
   low_target_judge: "Paddle 分数低", teacher_disagreement: "模型输出分歧",
   better_judged_candidate: "候选分数更高", numeric_conflict: "数字冲突",
   judge_precheck_reject: "评分预检未通过", empty: "Paddle 输出为空", format_invalid: "Paddle 格式无效",
+  ce_target_outlier: "Paddle 的 CE 距离高", ce_target_critical: "关键字段冲突",
+  ce_target_structure: "表格结构冲突", ce_judge_gain: "Jev 支持候选转录",
+};
+const ceBlocked = {
+  candidate_low_jev: "候选 Jev 分数偏低", competing_candidate: "其他转录的 Jev 分数接近",
+  insufficient_target_difference: "与 Paddle 的差异不足", insufficient_jev_gain: "Jev 对 Paddle 的分差不足",
+  judge_unavailable: "缺少可用的 Jev 分数", teacher_consensus_missing: "缺少独立教师共识",
 };
 const judgeStatuses = {scored: "已评分", precheck_reject: "预检未通过", render_error: "渲染失败",
   service_error: "服务异常", incomplete: "输出未完成", format_invalid: "格式无效", missing: "未评分"};
@@ -267,6 +274,8 @@ async function loadBatch(batch) {
     q("#review-download").href = batchPath() + "/export/review";
     q("#labels-download").href = batchPath() + "/export/selected?final=true";
     q("#selected-download").href = batchPath() + "/export/selected";
+    q("#hard-gt-download").href = batchPath() + "/export/hard-gt";
+    q("#hard-gt-download").hidden = data.active_thresholds.filter_mode !== "ce";
     q("#training-download").hidden = !data.rows.some(row => row.exportable && row.split !== "val");
     q("#validation-download").hidden = !data.rows.some(row => row.exportable && row.split === "val");
     renderOverview();
@@ -428,6 +437,16 @@ function resultCard(row, alias, view, highlight, onlyChanges = false, page = nul
 }
 
 function evidenceDetails(row) {
+  if (row.ce) {
+    const ce = row.ce;
+    const outcome = {accepted: "可自动出标", needs_review: "待核验", no_gap: "未检出难例", operational_error: "推理异常"};
+    const models = Object.entries(ce.model_ce).map(([alias,value]) => `${esc(nameOf(alias))} ${number(value)}`).join(" · ");
+    const details = ce.model_alias
+      ? `<p>参考转录 ${esc(nameOf(ce.model_alias))} · Jev ${number(ce.prob_yes)} · 支持教师 ${ce.supporting_aliases.map(alias => esc(nameOf(alias))).join("、")}</p>`
+      : ce.blocked.length ? `<p>${ce.blocked.map(key => esc(ceBlocked[key] || key)).join("、")}</p>` : "";
+    return `<details class="inspection-details"><summary>CE–Jev 判定 · ${outcome[ce.status]}</summary>
+      <p>Paddle 首轮 CE ${number(ce.target_ce)}</p><p>各模型 CE · ${models || "无可比较的转录"}</p>${details}</details>`;
+  }
   const p = row.policy, w = p.weights, s = row.signals;
   const rules = [
     ["Paddle 质量分", row.models[row.target_alias].judge?.prob_yes, "≤", p.low_judge, "low_target_judge", "target_risk"],
