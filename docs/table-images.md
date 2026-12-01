@@ -65,3 +65,32 @@ GlyphStack 在采集时同时保存识别模型读到的表格裁图和格内图
 JESD209-6 表 4 的图例和五条 Note 在原页中共占一个跨 21 列的单元格。CPU 原始输出中，Paddle 拆成 11 行，OXR 拆成 2 行，Ovis 把文字写在表格外。用相同输出回放后，三份候选均得到一个跨 21 列的表注；OXR 和 Ovis 的注释文字在折叠空白后与 PDF 一致，Paddle 的注释仍含字符误读。表 18 的表注则跨 5 列，修复只作用于表注，正文表头仍按各模型的转录显示。
 
 用修复后的候选再跑双教师家族纠错推荐，五张抽样表中仍为 0/5。该对照将 Jev 分数统一设为 1，用于单独检查家族门槛。表 19、75 原本就与 Paddle 一致。表 4、18、74 的两份教师标签仍分属两个各只有一票的组。表 4 的两个教师都把实际跨 17 个速率列的表头写成跨 16 列。因此，看自动 GT 比例时要区分「原标签已一致」和「有差异但未达成纠错共识」。针对后一类，可以在复核时优先检查叶表头与正文的列边界。
+
+## 教师有分歧时核验原 PDF
+
+从 PDF 导入的页面会记录源文件路径、页码和渲染 DPI。挖掘完成强教师复读后，仍无推荐纠错标签的表格难例进入原页核验。在 CE 模式下，已有正式 CE 标签的区域沿用该标签。核验重新渲染相同的页面区域，逐像素比对 PNG 或重现 PaddleX 的 JPEG 编码。两组线条提取参数均得到同一闭合网格后，程序用 PDF 文字层核对每一行的单元格数和逐格文字，包括空格子。逐行一致的候选可以按原页坐标回填跨度。多份候选都满足条件时，优先取需要调整格数最少的一份。[核验实现](../rsi_ocr/pdf_tables.py)
+
+批次的 `production/pdf_table_candidates.jsonl` 记录尝试过的区域、来源模型、改动格数和核验标签；无法核验的记录带有 `needs_review` 和原因。Studio 在难例详情中显示「PDF 原页核验」，审核员可以对照裁图后采用并导出。该候选独立于教师票数，人工采用前不作为新的核验 GT 写入训练集。含图片、疑似上下标、原页无法复现和边框有歧义的区域交给复核。JESD209-6 的五表回放中，表 18 采用 OXR 后 47/47 格吻合。表 4 用原页校正 OXR 的 3 个格子后 170/170 格吻合。两项均按格坐标、跨度和文字与参考逐一比对。
+
+已有批次可用以下命令核对单表。页码从 PDF 第一页起按 1 编号，四个坐标以左上角为原点、单位为 PDF 点。命令读取本地原 PDF 和原裁图，结果输出到终端。
+
+```bash
+rsi-ocr verify-pdf-table production/evidence.jsonl --case-id CASE_ID \
+  --pdf document.pdf --page 42 --bbox 70 108 722 448
+```
+
+## 单元格里嵌入另一张表
+
+![两层表格，右下单元格含独立的 Min/Max 子表](examples/nested-table.png)
+
+合成样例的外表是两行两列，右下单元格中有一张带独立边框的两行两列子表。三套本地 CPU 权重读取同一张图，使用项目的区域表格提示词。PaddleOCR-VL 1.6 生成单层 OTSL；OXR-1.0 和 OvisOCR3 各生成一张单层 HTML 表。三者都读出了 Min、Max、10、20，重建后均为四行三列，没有表达子表属于哪个格子。这是单个样例的结构检验。
+
+另外向三套官方后处理输入正确的嵌套结构，结果如下。
+
+| 官方库与路径 | 已有正确的子表标记时 |
+|---|---|
+| PaddleX 的 OTSL 转 HTML | 将格内的字面 HTML 转义为文字；导出结构由单层网格和合并格组成。[转换源码](https://github.com/PaddlePaddle/PaddleX/blob/release/3.7/paddlex/inference/pipelines/paddleocr_vl/uilts.py) |
+| OXR 的 HTML 导出 | 保留嵌套 HTML，在浏览器中可显示。转成 Markdown 时，测试中的父格和子格文字粘连，外表相邻单元格丢失。表内图片的回填只关联 Picture 块。[HTML 导出](https://github.com/SoMarkAI/OXR/blob/b2ee4ac12ed220bf7fefa74951babf0d3b05e766/oxr/pipeline/postprocess/table_postprocess.py) · [Markdown 转换](https://github.com/SoMarkAI/OXR/blob/b2ee4ac12ed220bf7fefa74951babf0d3b05e766/oxr/utils/table.py) |
+| OvisOCR3 的单页 Markdown 与跨页回写 | 单页 Markdown 保留了测试的嵌套 HTML。跨页处理在替换原表片段时明确拒绝了嵌套表。[官方实现](https://huggingface.co/ATH-MaaS/OvisOCR3/blob/main/document_crosspage.py) |
+
+GlyphStack 现有 HTML 解析器在父单元格内再次遇到 `<table>` 时会报告格式无效；评分、GT 和训练都按单层网格表示。若要保留可编辑的子表，需要为父格保存子表节点，并在预览、评分和导出时遍历各层。只把子表保存成格内图片可以展示外观，不能提供子表的逐格 GT。[表格格式解析](../rsi_ocr/formats.py)

@@ -71,6 +71,13 @@ def main(argv=None):
     evaluate.add_argument("--text-cer", type=fraction, default=0.02, help="maximum CER for a correct text result")
     evaluate.add_argument("--table-teds", type=fraction, default=0.95, help="minimum TEDS for a correct table")
     evaluate.add_argument("--ce", action="store_true", help="also evaluate CE screening and automatic reference labels")
+    verify = sub.add_parser("verify-pdf-table", help="verify a saved OCR candidate against a native PDF")
+    verify.add_argument("evidence", type=absolute)
+    verify.add_argument("--case-id", required=True)
+    verify.add_argument("--pdf", type=absolute, required=True)
+    verify.add_argument("--page", type=positive, required=True, help="one-based PDF page")
+    verify.add_argument("--bbox", type=float, nargs=4, required=True, metavar=("LEFT", "TOP", "RIGHT", "BOTTOM"),
+                        help="crop in PDF points from the upper-left corner")
     ce_filter = sub.add_parser("filter-ce", help="apply CE screening to saved evidence without model requests")
     ce_filter.add_argument("evidence", type=absolute)
     ce_filter.add_argument("--out", type=absolute, required=True)
@@ -108,6 +115,16 @@ def main(argv=None):
             result = benchmark.evaluate(args.evidence, args.references, args.out, args.budget, args.partition,
                                         args.text_cer, args.table_teds, ce_policy=ce_policy)
         print(json_text(result))
+        return 0
+    if args.command == "verify-pdf-table":
+        from .pdf_tables import verify_table
+        from .store import read_rows
+
+        row = next((r for r in read_rows(args.evidence) if r["case_id"] == args.case_id), None)
+        if row is None:
+            cli.error("case ID absent from evidence")
+        result = verify_table(row, args.pdf, args.page, args.bbox, args.evidence.parent)
+        print(json_text({"case_id": args.case_id, "pdf_page": args.page, "bbox": args.bbox, **result}))
         return 0
     config = load_config(args.config)
     if args.command == "filter-ce":

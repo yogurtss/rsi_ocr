@@ -4,7 +4,7 @@ const q = (selector) => document.querySelector(selector);
 const esc = (value) => String(value ?? "").replace(/[&<>"']/g, character => ({
   "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
 }[character]));
-const names = {paddle: "PaddleOCR‑VL", oxr: "OXR‑1.0", ovis: "OvisOCR3", jev: "Jev"};
+const names = {native_pdf: "PDF 原页核验", paddle: "PaddleOCR‑VL", oxr: "OXR‑1.0", ovis: "OvisOCR3", jev: "Jev"};
 const tasks = {text: "文字", table: "表格"};
 const selectionReasons = {table_image_incomplete: "没有候选完整保留格内图片", low_score: "最高分偏低", close_scores: "不同转录的分数接近",
   partial_scores: "部分候选评分失败", judge_disabled: "Jev 已关闭",
@@ -331,7 +331,7 @@ async function selectCase(id, {reveal = false} = {}) {
     const reviewedModel = data.decision?.model_alias;
     const repaired = Object.keys(data.models).find(alias => data.baseline_views[alias]?.repaired);
     state.compare = reviewedModel && Object.hasOwn(data.models, reviewedModel)
-      ? reviewedModel : data.ce?.model_alias || data.selection.model_alias || repaired || "";
+      ? reviewedModel : data.pdf_review_alias || data.ce?.model_alias || data.selection.model_alias || repaired || "";
     const first = Object.keys(data.models).find(alias => hasPreview(data, alias));
     if (!hasPreview(data, data.target_alias) && first) await fetchComparison(data, first);
     if (request !== state.request) return;
@@ -616,12 +616,21 @@ function renderComparison() {
   q("#selection-heading").textContent = heading;
   q("#selection-model").textContent = alias ? nameOf(alias) : "";
   const details = [];
+  if (row.pdf_verification?.status === "needs_review") {
+    const why = {possible_subscript_or_superscript: "需核对上下标", unresolved_grid: "网格未闭合或有歧义",
+      missing_text_layer: "缺少文字层", cell_text_mismatch: "逐格文字与原文不符", embedded_image: "表内有图片",
+      not_plain_table: "表内有图片", crop_mismatch: "无法复现裁图", crop_hash_mismatch: "裁图已更改",
+      source_unavailable: "原 PDF 无法读取", missing_source_geometry: "缺少原页坐标",
+      invalid_bbox: "坐标无效", invalid_page: "页码无效", unsupported_geometry: "原页几何不适用"};
+    details.push("PDF 原页核验待复核 · " + (why[row.pdf_verification.reason] || row.pdf_verification.reason));
+  }
   if (alias && alias === row.ce?.model_alias) {
     const ce = row.ce;
     details.push(ce.prob_yes == null ? "参考转录缺少 Jev 分数" : "参考转录 Jev " + number(ce.prob_yes));
     if (ce.judge_gain != null) details.push(`相对 Paddle ${ce.judge_gain > 0 ? "+" : ""}${number(ce.judge_gain)}`);
   }
   if (row.baseline_views[alias]?.repaired) details.push("已转换原始 OTSL · 仅供预览");
+  if (model.source === "native_pdf") details.push(`原页逐格核验 · ${nameOf(model.model)} · 调整 ${row.pdf_verification.moved_or_resized} 格`);
   if (model.note_cell_repair) details.push(`已按原图边框还原表注 · 跨 ${model.note_cell_repair.colspan} 列`);
   if (alias && alias !== automatic) details.push(automatic ? "自动择优 · " + nameOf(automatic) : "无自动择优结果");
   if (selection.prob_yes != null) details.push("自动择优分 " + number(selection.prob_yes));
@@ -713,7 +722,7 @@ function renderCase() {
   const decision = row.decision;
   const stateLabel = decision?.status || "pending";
   const reviewStatus = decision?.status === "approved" ? "人工已采用" : decision ? statuses[stateLabel] : "未人工复核";
-  const suggested = decision ? null : row.ce?.model_alias || row.selection.model_alias;
+  const suggested = decision ? null : row.pdf_review_alias || row.ce?.model_alias || row.selection.model_alias;
   const candidates = Object.keys(row.models).filter(key => row.models[key].label);
   if (suggested && candidates.includes(suggested)) {
     candidates.splice(candidates.indexOf(suggested), 1);

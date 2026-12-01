@@ -583,7 +583,16 @@ def create_app(run=None, evaluation=None, production=None, library=None, manager
         if case_id not in batch["rows"]:
             raise HTTPException(404, "样本不存在")
         with evidence_stream(batch) as stream:
-            return batch, evidence_row(stream, batch["rows"][case_id])
+            row = evidence_row(stream, batch["rows"][case_id])
+        verified = row.get("pdf_verification", {})
+        if verified.get("status") == "source_supported_candidate":
+            alias = "native_pdf"
+            while alias in row["models"]:
+                alias += "_"
+            row["pdf_review_alias"] = alias
+            row["models"][alias] = {"status": "ok", "label": verified["label"], "source": "native_pdf",
+                                    "model": verified["model_alias"], "format": "html"}
+        return batch, row
 
     @app.get("/")
     def index():

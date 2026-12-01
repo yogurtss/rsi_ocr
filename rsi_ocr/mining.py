@@ -428,8 +428,24 @@ def mine(config, manifest, output, cached_readers=False, check_cancelled=None, r
             rows = [updates.get(row["case_id"], row) for row in rows]
     if check_cancelled:
         check_cancelled()
+    # Run PDFium after the worker pool has finished, including the strong-teacher pass.
+    for row in rows:
+        if (row["task"] != "table" or not row["hard_case"] or not row.get("source_pdf")
+                or row.get("ce", {}).get("status") == "accepted"
+                or any(p["recommended"] for p in row["proposals"])):
+            continue
+        if check_cancelled:
+            check_cancelled()
+        from .pdf_tables import verify_captured_table
+
+        row["pdf_verification"] = verify_captured_table(row, manifest.parent)
     chosen = select(rows, policy)
     write_rows(output / "evidence.jsonl", rows)
+    verified = [row for row in rows if "pdf_verification" in row]
+    write_rows(output / "pdf_table_candidates.jsonl", (
+        {**{k: row[k] for k in ("case_id", "doc_id", "page_id", "region_id", "image_sha256")},
+         **row["pdf_verification"]} for row in verified
+    ))
     write_rows(output / "selected.jsonl", (selected_result(row) for row in rows))
     write_rows(output / "review.jsonl", chosen)
     write_rows(output / "candidate_labels.jsonl", (
@@ -447,6 +463,8 @@ def mine(config, manifest, output, cached_readers=False, check_cancelled=None, r
                "mining": policy,
                "services": {alias: {key: spec[key] for key in ("model", "revision")}
                             for alias, spec in miner.models.items()}}
+    if verified:
+        summary["pdf_table_verification"] = dict(Counter(row["pdf_verification"]["status"] for row in verified))
     if ce is not None:
         labels = [record for row in rows if (record := hard_gt_record(row, row, ce))]
         write_rows(output / "hard_gt.jsonl", labels)

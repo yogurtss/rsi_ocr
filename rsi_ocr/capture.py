@@ -164,14 +164,16 @@ def record_table_images(inner, recorder, *, original_geometry):
     def collect_regions(page_idx, blocks_for_img, imgs_in_doc_for_img, layout_prep_cfg):
         result = collect(page_idx, blocks_for_img, imgs_in_doc_for_img, layout_prep_cfg)
         figures = {item["path"]: item for item in imgs_in_doc_for_img}
-        for _, index, crop, _, _, token_map in result[0]:
+        for _, index, crop, prompt, _, token_map in result[0]:
+            region = {}
             if token_map:
                 assets = {token: {"source": path,
                                   "sha256": save_figure(recorder.root / "crops", figures[path]["img"])}
                           for token, path in token_map.items()}
-                region = {"table_images": assets}
-                if original_geometry:
-                    region.update(bbox=list(map(int, blocks_for_img[index]["box"])), bbox_source="paddle_table_layout")
+                region["table_images"] = assets
+            if original_geometry and (token_map or prompt == "Table Recognition:"):
+                region.update(bbox=list(map(int, blocks_for_img[index]["box"])), bbox_source="paddle_table_layout")
+            if region:
                 recorder.table_regions[str(id(crop))] = region
         return result
 
@@ -188,7 +190,7 @@ def record_table_images(inner, recorder, *, original_geometry):
     try:
         yield True
         attached = {id(row["table_images"]) for row in recorder.rows if "table_images" in row}
-        if any(id(region["table_images"]) not in attached for region in recorder.table_regions.values()):
+        if any(id(region["table_images"]) not in attached for region in recorder.table_regions.values() if "table_images" in region):
             raise RuntimeError("未能将表内图片关联到 Paddle 表格请求，请检查 PaddleX 版本及表格识别提示词")
     finally:
         inner._paddleocr_vl_collect_page_vlm_entries_core = collect
@@ -577,7 +579,7 @@ def capture_pages(config, manifest, root, progress=None, report_device=None, pla
     def recognize(client, entry, source, detector, prepared, times, started, scratch):
         pipeline, inner, recorder = client
         page, shard = entry.page, entry.shard
-        recorder.page = {k: page[k] for k in ("doc_id", "page_id", "eval_partition") if k in page}
+        recorder.page = {k: page[k] for k in ("doc_id", "page_id", "eval_partition", "source_pdf", "pdf_dpi") if k in page}
         recorder.page.update(split=page.get("split", "mine"), page_image=str(entry.image))
         recorder.rows = []
         recorder.request_times = []

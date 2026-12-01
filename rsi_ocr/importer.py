@@ -236,7 +236,10 @@ def render_pages(source, output, settings, progress=None, *, reuse_existing=Fals
         counts[doc_id] = count
         for number in range(1, count + 1):
             image = Path("pages") / doc_id / f"{number}{'.png' if ext == '.pdf' else ext}"
-            rows.append({"doc_id": doc_id, "page_id": number, "image": image.as_posix(), "split": "mine"})
+            page = {"doc_id": doc_id, "page_id": number, "image": image.as_posix(), "split": "mine"}
+            if ext == ".pdf":
+                page.update(source_pdf=str(file.resolve()), pdf_dpi=dpi)
+            rows.append(page)
     plan = RenderPlan(output / "pages.jsonl", rows, base, dpi, reuse_existing, signatures, counts, previous)
     if streaming:
         return plan
