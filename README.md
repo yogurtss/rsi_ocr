@@ -231,4 +231,6 @@ glyphstack stop all --port 8520            # 命令行卸载全部模型
 - **取自动结果**。批次结束即生成 `production/selected.jsonl`，也可从 Studio 顶部「导出 → 区域自动择优结果 JSONL」下载。旧批次直接用已保存的评分生成下载内容。
 - **导出**。审核决定写入 `production/review.sqlite`。无需打开 Studio 或逐条确认，批次结束即可使用自动标签。命令行运行 `rsi-ocr export runs/批次名/production/evidence.jsonl --out training` 可导出 SFT 和 GRPO 数据，已有 Studio 筛查记录时会采用人工改选并跳过驳回项；显式传入复核记录文件时仅导出文件中已通过的样本。Studio 顶部「导出 → 最终标签 JSONL」和 SFT 导出默认采用自动标签，人工改选的区域采用确认后的标签，驳回的区域跳过。导出生成带 UTC 时间戳的 SFT JSONL，保存在 `production/sft_exports/`。图片路径指向批次裁图，表格答案采用 OTSL。[PaddleOCR‑VL 官方数据格式](https://github.com/PaddlePaddle/ERNIE/blob/release/v1.5/docs/paddleocr_vl_sft_zh.md)
 
+表格单元格支持图片。Studio 会在相应单元格显示原图，最终标签 JSONL 的 `rendered_html` 可离线显示完整表格。参阅[表内图片的数据流、三种上游实现与缺图排查](docs/table-images.md)。
+
 已有 OmniDocBench 批次、区域清单或独立模型服务，可参阅[基准评测和分步命令](docs/advanced.md)。

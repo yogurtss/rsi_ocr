@@ -68,6 +68,8 @@
         <input id="search" type="search" placeholder="搜索文档、区域或样本 ID">
           <label><span>样本范围</span><select id="scope">
             <option value="all">全部样本</option>
+            <option value="passed">Paddle 通过当前筛选</option>
+            <option value="ce_accepted" hidden>CE–Jev 已出标</option>
             <option value="auto_hard">已自动选定的难例</option>
             <option value="needs_choice">待人工选模</option><option value="queue">抽查队列</option>
             <option value="selection_check">择优有提示</option><option value="audit">随机抽审</option><option value="outside">未入队</option>

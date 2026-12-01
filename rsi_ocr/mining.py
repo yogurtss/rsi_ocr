@@ -4,17 +4,34 @@ from itertools import combinations, islice
 from pathlib import Path
 
 from .ce import assess_ce, ce_settings, filter_mode, hard_gt_record
-from .formats import NUMBER, normalize, similarity, table_cells, table_html, table_metrics
+from .formats import NUMBER, markdown_label, math_delimiters, normalize, similarity, table_cells, table_html, table_metrics
 from .service import Service
 from .store import Cache, atomic_output, digest, json_text, read_rows, write_rows
+from .table_images import FIGURE, rendered_table
+from .table_notes import NOTE, note_cells, ruled_footer
 
 
-def candidate(result, task):
+def candidate(result, task, figures=None, footer=None):
     if result["status"] != "ok":
         return result
     raw = result["raw"]
     try:
-        label = table_html(table_cells(raw, result["format"])) if task == "table" else raw.strip()
+        if task == "table":
+            sources = {asset["source"]: token for token, asset in (figures or {}).items()}
+            if footer is None:
+                cells = table_cells(raw, result["format"], sources)
+            else:
+                cells, repaired = note_cells(raw, result["format"], sources, footer)
+                if repaired:
+                    result = {**result, "note_cell_repair": {"row": footer.row, "colspan": footer.columns}}
+            label = table_html(cells)
+            if figures:
+                counts = Counter(token for cell in cells for token in FIGURE.findall(cell.text))
+                bad = [token for token in figures if counts[token] != 1]
+                if bad:
+                    result = {**result, "image_token_errors": bad}
+        else:
+            label = math_delimiters(raw.strip())
     except ValueError as error:
         return {**result, "status": "format_invalid", "detail": str(error)}
     if not label:
@@ -78,6 +95,8 @@ def classify(target, signals, policy):
     reasons = []
     if malformed:
         reasons.append(target["status"])
+    if target.get("image_token_errors"):
+        reasons.append("table_image_incomplete")
     if target_score is not None and target_score <= policy["low_judge"]:
         reasons.append("low_target_judge")
     if disagreement is not None and disagreement >= policy["disagreement"]:
@@ -98,7 +117,8 @@ def classify(target, signals, policy):
 
 def proposals(case, inputs, target_alias, policy):
     target = inputs[target_alias]
-    alternatives = [row for alias, row in inputs.items() if alias != target_alias and "label" in row]
+    alternatives = [row for alias, row in inputs.items()
+                    if alias != target_alias and "label" in row and not row.get("image_token_errors")]
     result = []
     for label in dict.fromkeys(row["label"] for row in alternatives):
         if "label" in target and compare(case["task"], target["label"], label)[0] <= 1e-12:
@@ -119,6 +139,9 @@ def choose_transcription(models, target, policy, task="text"):
     choice = {"model_alias": None, "prob_yes": None, "margin": None, "status": "unavailable", "reasons": []}
     if not valid:
         return {**choice, "reasons": ["no_valid_output"]}
+    valid = [alias for alias in valid if not models[alias].get("image_token_errors")]
+    if not valid:
+        return {**choice, "status": "needs_choice", "reasons": ["table_image_incomplete"]}
 
     ranked = []
     partial = False
@@ -147,7 +170,7 @@ def choose_transcription(models, target, policy, task="text"):
             pool = valid
             reasons = ["all_precheck_rejected"]
         families = defaultdict(set)
-        labels = {alias: normalize(models[alias]["label"]) for alias in pool}
+        labels = {alias: normalize(models[alias]["label"], task) for alias in pool}
         for alias, label in labels.items():
             families[label].add(models[alias].get("family") or alias)
         winner = max(pool, key=lambda alias: len(families[labels[alias]]))
@@ -188,18 +211,19 @@ def stored_selection(row, policy):
     return selection
 
 
-def selected_result(row):
+def selected_result(row, *, include_images=True):
     selection = row["selection"]
     alias = selection["model_alias"]
+    label = markdown_label(row["task"], row["models"][alias]["label"]) if alias else None
     return {**{key: row[key] for key in ("case_id", "doc_id", "page_id", "region_id", "task", "image_sha256")},
-            **selection, "label": row["models"][alias]["label"] if alias else None}
+            **selection, "label": label, **(rendered_table(row, label) if include_images else {})}
 
 
 def automatic_label(row, selection):
     alias = selection and selection.get("model_alias")
     if alias:
         return {"case_id": row["case_id"], "image_sha256": row["image_sha256"],
-                "source": "automatic", "model_alias": alias, "label": row["models"][alias]["label"]}
+                "source": "automatic", "model_alias": alias, "label": markdown_label(row["task"], row["models"][alias]["label"])}
 
 
 class Miner:
@@ -218,10 +242,15 @@ class Miner:
             raise ValueError(f"image changed after capture: {path}")
         if not image.startswith((b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff")):
             raise ValueError(f"expected PNG or JPEG crop: {path}")
-        case_id = digest(json_text([case["doc_id"], case["page_id"], case["region_id"], task, image_hash]).encode())
+        identity = [case["doc_id"], case["page_id"], case["region_id"], task, image_hash]
+        if case.get("table_images"):
+            identity.append({token: asset["sha256"] for token, asset in case["table_images"].items()})
+        case_id = digest(json_text(identity).encode())
         target = self.policy["target"]
         readers = [target, *self.policy["teachers"]] if previous is None else [self.policy["strong_teacher"]]
         inputs = {} if previous is None else previous["models"].copy()
+        checked_footer = False
+        footer = None
         for alias in readers:
             spec = self.models[alias]
             if task not in spec["tasks"]:
@@ -229,8 +258,12 @@ class Miner:
             result = case.get("target") if alias == target else None
             if result is None:
                 result = self.services[alias].read(task, image)
+            if (task == "table" and not checked_footer and result["status"] == "ok"
+                    and NOTE.search(result["raw"])):
+                footer = ruled_footer(image)
+                checked_footer = True
             inputs[alias] = candidate({"model": spec["model"], "revision": spec["revision"],
-                                       **result, "family": spec["family"]}, task)
+                                       **result, "family": spec["family"]}, task, case.get("table_images"), footer)
         judge = self.policy.get("judge")
         if judge:
             existing = {row["label"]: row["judge"] for row in inputs.values()
@@ -401,7 +434,7 @@ def mine(config, manifest, output, cached_readers=False, check_cancelled=None, r
     write_rows(output / "review.jsonl", chosen)
     write_rows(output / "candidate_labels.jsonl", (
         {"case_id": row["case_id"], "task": row["task"], "image_sha256": row["image_sha256"],
-         "status": "unverified", **proposal}
+         "status": "unverified", **proposal, **rendered_table(row, proposal["label"])}
         for row in chosen for proposal in row["proposals"]
     ))
     summary = {"scanned": len(rows), "review": len(chosen), "hard_cases": sum(row["hard_case"] for row in rows),

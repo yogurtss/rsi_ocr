@@ -19,10 +19,53 @@ except ImportError:
 
 OTSL = re.compile(r"<(fcel|ecel|lcel|ucel|xcel|nl)>")
 NUMBER = re.compile(r"[+\-−]?(?:\d+(?:[.,:/-]\d+)*|[.,]\d+)(?:[eE][+\-−]?\d+)?[%％‰]?")
+MATH_PAIRS = {r"\(": (r"\)", "$"), r"\[": (r"\]", "$$"), r"\[\[": (r"\]\]", "$$")}
+MATH_TOKEN = re.compile(r"\\\\|\\\[\\\[|\\\]\\\]|\\[()[\]]|`+|\n[ \t]*\n")
 
 
-def normalize(text):
-    return re.sub(r"\s+", " ", unicodedata.normalize("NFC", text)).strip()
+def math_delimiters(text):
+    """Use Markdown delimiters for paired LaTeX math in a single text block or cell."""
+    if r"\(" not in text and r"\[" not in text:
+        return text
+    parts = []
+    start = 0
+    opening = None
+    depth = 0
+    code = None
+    for token in MATH_TOKEN.finditer(text):
+        value = token[0]
+        if value.startswith("`"):
+            if code is None or value == code:
+                code = value if code is None else None
+                opening = None
+                depth = 0
+            continue
+        if code or value == r"\\":
+            continue
+        if value.startswith("\n"):
+            depth = 0
+            opening = None
+        elif value in MATH_PAIRS:
+            # An opening delimiter inside pending math makes the span ambiguous.
+            opening = token if depth == 0 else None
+            depth += 1
+        elif depth:
+            depth -= 1
+            if opening and value == MATH_PAIRS[opening[0]][0]:
+                body = text[opening.end():token.start()].strip()
+                wrapped = re.fullmatch(r"(\${1,2})([^$]+)(?<!\\)\1", body)
+                if wrapped:
+                    body = wrapped[2].strip()
+                if body:
+                    delimiter = MATH_PAIRS[opening[0]][1]
+                    parts.extend((text[start:opening.start()], delimiter, body, delimiter))
+                    start = token.end()
+            opening = None
+    return "".join(parts) + text[start:]
+
+
+def normalize(text, task="text"):
+    return re.sub(r"\s+", " ", unicodedata.normalize("NFC", markdown_label(task, text))).strip()
 
 
 def similarity(left, right):
@@ -48,8 +91,9 @@ class Cell:
 
 
 class HtmlTable(HTMLParser):
-    def __init__(self):
+    def __init__(self, image_tokens=None):
         super().__init__(convert_charrefs=True)
+        self.image_tokens = image_tokens or {}
         self.rows = []
         self.in_row = False
         self.state = "before"
@@ -72,6 +116,11 @@ class HtmlTable(HTMLParser):
             self.cell = (tag, height, width, [])
         elif tag == "br" and self.cell:
             self.cell[3].append("\n")
+        elif tag == "img" and self.cell:
+            token = self.image_tokens.get(dict(attrs).get("src"))
+            if token is None:
+                raise ValueError("table image has no captured source")
+            self.cell[3].append(token)
         elif tag not in {"b", "i", "em", "strong", "span", "sub", "sup", "code", "u", "s", "p"} or not self.cell:
             raise ValueError(f"unexpected HTML table tag <{tag}>")
         elif tag in {"sub", "sup"}:
@@ -79,7 +128,7 @@ class HtmlTable(HTMLParser):
 
     def handle_startendtag(self, tag, attrs):
         self.handle_starttag(tag, attrs)
-        if tag != "br":
+        if tag not in {"br", "img"}:
             self.handle_endtag(tag)
 
     def handle_endtag(self, tag):
@@ -105,8 +154,8 @@ class HtmlTable(HTMLParser):
             raise ValueError("text outside table cells")
 
 
-def parse_html(text):
-    parser = HtmlTable()
+def parse_html(text, image_tokens=None):
+    parser = HtmlTable(image_tokens)
     parser.feed(text)
     parser.close()
     if parser.state != "after" or not parser.rows:
@@ -124,7 +173,7 @@ def parse_html(text):
             if region & occupied:
                 raise ValueError("overlapping table cells")
             occupied.update(region)
-            cells.append(Cell(row, col, height, width, content))
+            cells.append(Cell(row, col, height, width, math_delimiters(content)))
             col += width
         if not any(r == row for r, _ in occupied):
             raise ValueError("empty table row")
@@ -164,7 +213,7 @@ def parse_otsl(text):
             width += 1
         while positions.get((row + height, col), (None,))[0] == "ucel":
             height += 1
-        cells.append(Cell(row, col, height, width, value))
+        cells.append(Cell(row, col, height, width, math_delimiters(value)))
         for dy in range(height):
             for dx in range(width):
                 if dx or dy:
@@ -175,11 +224,11 @@ def parse_otsl(text):
     return cells
 
 
-def table_cells(text, source="auto"):
+def table_cells(text, source="auto", image_tokens=None):
     text = unfence(text)
     if source == "otsl" or (source == "auto" and OTSL.match(text)):
         return parse_otsl(text)
-    return parse_html(text)
+    return parse_html(text, image_tokens)
 
 
 def table_html(cells):
@@ -195,6 +244,18 @@ def table_html(cells):
             content = content.replace(f"&lt;{tag}&gt;", f"<{tag}>").replace(f"&lt;/{tag}&gt;", f"</{tag}>")
         rows[cell.row].append(f"<td{attrs}>{content}</td>")
     return "<table>" + "".join("<tr>" + "".join(row) + "</tr>" for row in rows) + "</table>"
+
+
+def markdown_label(task, label):
+    """Read stored labels written before formula delimiters were normalized."""
+    if not label or (r"\(" not in label and r"\[" not in label):
+        return label
+    if task == "table":
+        try:
+            return table_html(table_cells(label))
+        except ValueError:
+            return label
+    return math_delimiters(label)
 
 
 def table_otsl(cells):

@@ -305,6 +305,12 @@ dialog::backdrop { background: #101b34bb; }
   padding:13px 17px; font-size:.9rem; font-weight:660; }
 .source figcaption span { color:var(--muted); font: 500 .78rem "IBM Plex Mono",monospace; }
 .source .page-preview, .source .crop { flex:1; width:100%; margin:0; border:0; border-radius:0; padding:18px; cursor:zoom-in; }
+.source .crop, .source .page-preview { grid-template-columns:minmax(0,1fr); }
+.source .crop img { width:auto; height:auto; }
+.selection-pane .panel-heading { flex-wrap:wrap; }
+#selection-output { max-height:none; }
+#selection-output[data-task="table"] { max-height:48dvh; scrollbar-gutter:stable; }
+.inspection .output-scroll { overscroll-behavior-block:auto; }
 .original-pane { background:#2d3042; border-color:#2d3042; color:white; }
 .original-pane figcaption span { color:#c8cada; }
 .original-pane .page-preview { min-height:240px; background-color:#35394c;
@@ -547,7 +553,7 @@ dialog::backdrop { background: #101b34bb; }
     flex-direction:column; padding:0; }
   .inspection .case-header { flex:none; margin:0; padding:14px 24px; }
   .inspection .case-heading h2 { margin:3px 0; font-size:clamp(1.2rem,2vw,1.55rem); }
-  .inspection-body { flex:1; min-height:0; overflow:auto; padding:0 24px 18px;
+  .inspection-body { flex:1; min-width:0; min-height:0; overflow:auto; padding:0 24px 18px;
     scrollbar-gutter:stable; }
   .inspection .review-dock { position:static; flex:none; margin:0; padding:12px 24px;
     border:0; border-top:1px solid var(--line); border-radius:0; }
@@ -555,8 +561,7 @@ dialog::backdrop { background: #101b34bb; }
   .original-pane .page-frame img { max-height:clamp(175px,31vh,400px); }
   .crop-pane .crop { min-height:68px; padding:10px 14px; }
   .crop-pane img { max-height:clamp(62px,12vh,140px); }
-  #selection-output { min-height:59px; max-height:28dvh; padding:10px 16px; }
-  .selection-pane:has(#selection-table) #selection-output { max-height:clamp(112px,18dvh,192px); }
+  #selection-output { min-height:59px; padding:10px 16px; }
 }
 .diff-list { grid-column: 1/-1; min-width: 0; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
 .diff-list header { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 8px 12px; }
@@ -626,3 +631,5 @@ dialog::backdrop { background: #101b34bb; }
   .source .crop, .source .page-preview { padding:5px; }
   .case-heading h2 { font-size:1.22rem; }
 }
+
+.cell-figure { max-width: min(100%, 12rem); max-height: 7rem; width: auto; height: auto; object-fit: contain; vertical-align: middle; }

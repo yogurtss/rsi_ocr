@@ -6,8 +6,9 @@ from math import isfinite
 import re
 from statistics import mean
 
-from .formats import normalize, similarity, table_cells, table_metrics
+from .formats import markdown_label, normalize, similarity, table_cells, table_metrics
 from .store import read_rows, write_rows
+from .table_images import rendered_table
 
 
 CE_DEFAULTS = {
@@ -124,6 +125,8 @@ def assess_ce(row, policy, settings=None, measured=None):
     reasons = []
     if malformed:
         reasons.append(target_model["status"])
+    if target_model.get("image_token_errors"):
+        reasons.append("table_image_incomplete")
     if target_ce and target_ce >= threshold:
         reasons.append("ce_target_outlier")
     if any(pair["critical_conflict"] for pair in direct.values()):
@@ -145,6 +148,7 @@ def assess_ce(row, policy, settings=None, measured=None):
 
     def usable(alias):
         return (bool(models[alias].get("family"))
+                and not models[alias].get("image_token_errors")
                 and models[alias].get("judge", {}).get("status") != "precheck_reject"
                 and (scores[alias] is None or scores[alias] > settings["target_low_judge"]))
 
@@ -219,11 +223,13 @@ def hard_gt_record(row, result, settings):
         **{key: row[key] for key in ("case_id", "doc_id", "page_id", "region_id", "task", "image", "image_sha256")},
         "split": row.get("split", "mine"), "source": "ce_jev", "rule_version": CE_VERSION,
         "target_alias": row["target_alias"], "target_status": target["status"],
-        "target_label": target.get("label", target.get("raw")), "target_revision": target.get("revision"),
-        "model_alias": alias, "label": row["models"][alias]["label"],
+        "target_label": markdown_label(row["task"], target["label"]) if "label" in target else target.get("raw"),
+        "target_revision": target.get("revision"),
+        "model_alias": alias, "label": markdown_label(row["task"], row["models"][alias]["label"]),
         "support": [{key: row["models"][name].get(key) for key in ("family", "model", "revision", "judge")} | {"alias": name}
                     for name in ce["supporting_aliases"]],
         "reasons": result["reasons"], "ce": ce, "thresholds": settings,
+        **rendered_table(row, row["models"][alias]["label"]),
     }
 
 

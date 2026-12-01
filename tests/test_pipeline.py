@@ -11,12 +11,12 @@ from unittest.mock import Mock, patch
 
 from rsi_ocr.capture import Recorder, capture_gpu_pages, capture_pages
 from rsi_ocr.config import load_config
-from rsi_ocr.formats import table_cells, table_otsl
-from rsi_ocr.mining import choose_transcription, mine
+from rsi_ocr.formats import math_delimiters, table_cells, table_otsl
+from rsi_ocr.mining import candidate, choose_transcription, mine
 from rsi_ocr.reward import score
 from rsi_ocr.service import Service
 from rsi_ocr.store import digest, read_rows, write_rows
-from rsi_ocr.training import export_training, train_command
+from rsi_ocr.training import export_training, paddle_sft_record, train_command
 
 DEFAULT = Path(__file__).resolve().parents[1] / "configs" / "default.yaml"
 PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jR1sAAAAASUVORK5CYII=")
@@ -60,6 +60,29 @@ class PipelineTest(unittest.TestCase):
         self.assertEqual(wrong_number["structure"], 1)
         self.assertLess(wrong_number["numeric"], 1)
         self.assertLess(wrong_number["score"], 1)
+
+    def test_formula_labels_preserve_raw_and_existing_markdown(self):
+        raw = r"价格 $12（件），\( \frac{x}{2} \) 与 $y$，\[\begin{matrix}a\\[2pt]b\end{matrix}\]"
+        expected = r"价格 $12（件），$\frac{x}{2}$ 与 $y$，$$\begin{matrix}a\\[2pt]b\end{matrix}$$"
+        result = candidate({"status": "ok", "raw": raw, "format": "text"}, "text")
+        self.assertEqual(result["raw"], raw)
+        self.assertEqual(result["label"], expected)
+        self.assertEqual(math_delimiters(expected), expected)
+        self.assertEqual(score("text", expected, raw, self.config["reward"])["score"], 1)
+        self.assertEqual(paddle_sft_record("image.png", "text", raw)["text_info"][1]["text"], expected)
+        literal = r"`\(code\)`，\\(literal\\)，（/），遗缺 \(x"
+        self.assertEqual(math_delimiters(literal), literal)
+        self.assertEqual(math_delimiters(r"\[\[x+y\]\]"), "$$x+y$$")
+        self.assertEqual(math_delimiters(r"$10, \($x$\), \[\$5 + y\]"), r"$10, $x$, $$\$5 + y$$")
+
+    def test_formula_normalization_is_scoped_to_one_table_cell(self):
+        otsl = r"<fcel>\(x<lcel><fcel>y\)<nl><fcel>\(x^2\)<fcel>$10<fcel>$z$<nl>"
+        html = r'<table><tr><td colspan="2">\(x</td><td>y\)</td></tr><tr><td>$x^2$</td><td>$10</td><td>$z$</td></tr></table>'
+        for raw, fmt in ((otsl, "otsl"), (html.replace("$x^2$", r"\(x^2\)"), "html")):
+            result = candidate({"status": "ok", "raw": raw, "format": fmt}, "table")
+            self.assertEqual(result["label"], html)
+            self.assertEqual(result["raw"], raw)
+        self.assertEqual(score("table", otsl, html, self.config["reward"])["score"], 1)
 
     def test_capture_records_unchanged_crop_and_resumes(self):
         self.config["capture"]["pipeline"]["pipeline_version"] = "v1.6"

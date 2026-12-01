@@ -27,9 +27,10 @@ from pydantic import BaseModel, Field
 from rsi_ocr.benchmark import reference_comparison, reference_metrics, region_key, selection_summary
 from rsi_ocr.ce import assess_ce, ce_settings, filter_mode, hard_gt_record, measure_ce
 from rsi_ocr.mining import FIXED_RULES, automatic_label, stored_selection, classify, select, selected_result
-from rsi_ocr.formats import table_cells, table_metrics
+from rsi_ocr.formats import OTSL, markdown_label, math_delimiters, table_cells, table_metrics, unfence
 from rsi_ocr.store import digest, json_text, write_rows
 from rsi_ocr.training import paddle_sft_record
+from rsi_ocr.table_images import figure_bytes, rendered_table
 
 ASSETS = Path(__file__).with_name("review_ui")
 SFT_SPLITS = {"mine": "train", "train": "train", "val": "val"}
@@ -60,7 +61,7 @@ def verified_image(row, record):
 
 def decision_record(row, status, alias):
     model = row["models"].get(alias, {})
-    label = (model.get("label") or "").strip() if status == "approved" else ""
+    label = markdown_label(row["task"], (model.get("label") or "").strip()) if status == "approved" else ""
     record = {"case_id": row["case_id"], "image_sha256": row["image_sha256"],
               "status": status, "source": "human_verified", "label": label, "model_alias": alias,
               "timestamp": datetime.now(timezone.utc).isoformat(timespec="microseconds")}
@@ -261,6 +262,7 @@ def read_batch(run, evaluation, title, report=None):
         entry["valid_target"] = bool(target.get("label"))
         judge = target.get("judge", {})
         entry["target_state"] = {"status": target.get("status"),
+                                 "image_token_errors": target.get("image_token_errors"),
                                  "judge": {key: judge.get(key) for key in ("status", "prob_yes")}}
         rows[row["case_id"]] = entry
     queue = {json.loads(line)["case_id"] for _, line in batch_lines(run / "review.jsonl", "读取复核队列", report)}
@@ -318,6 +320,8 @@ def output_view(label, baseline, task):
             return table_view(label, baseline)
         except ValueError:
             return {}
+    label = math_delimiters(label)
+    baseline = math_delimiters(baseline) if baseline else None
     if not baseline or label == baseline:
         return {"parts": [["equal", label]]}
     matcher = difflib.SequenceMatcher(None, baseline, label, autojunk=max(len(label), len(baseline)) > 12000)
@@ -328,6 +332,50 @@ def output_view(label, baseline, task):
         if start != stop:
             parts.append(["equal" if tag == "equal" else "insert", label[start:stop]])
     return {"parts": parts}
+
+
+@lru_cache(maxsize=1)
+def paddle_table_converter():
+    os.environ.setdefault("PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK", "1")
+    try:
+        from paddlex.inference.pipelines.paddleocr_vl.uilts import convert_otsl_to_html
+    except ImportError:
+        return None
+    return convert_otsl_to_html
+
+
+@lru_cache(maxsize=128)
+def repaired_otsl_preview(raw):
+    text = unfence(raw)
+    if not any(match[1] in {"fcel", "ecel"} for match in OTSL.finditer(text)):
+        return None
+    convert = paddle_table_converter()
+    if convert is not None:
+        try:
+            html = convert(text)
+            if html and table_cells(html, "html"):
+                return html
+        except (ValueError, IndexError):
+            return None
+    return None
+
+
+def preview_labels(row):
+    labels, repaired = {}, set()
+    for alias, model in row["models"].items():
+        label = model.get("label")
+        if (not label and row["task"] == "table" and model.get("status") == "format_invalid"
+                and isinstance(model.get("raw"), str)):
+            label = repaired_otsl_preview(model["raw"])
+            if label:
+                repaired.add(alias)
+        labels[alias] = label
+    return labels, repaired
+
+
+def model_views(labels, repaired, baseline, task):
+    return {alias: output_view(label, baseline, task) | ({"repaired": True} if alias in repaired else {})
+            for alias, label in labels.items()}
 
 
 class FixedRules(BaseModel):
@@ -369,7 +417,7 @@ def batch_ce_measurements(batch, policy):
         with evidence_stream(batch) as stream:
             for entry in batch["rows"].values():
                 row = evidence_row(stream, entry)
-                models = {alias: {key: model[key] for key in ("family", "status", "judge") if key in model}
+                models = {alias: {key: model[key] for key in ("family", "status", "judge", "image_token_errors") if key in model}
                           for alias, model in row["models"].items()}
                 measurements[entry["case_id"]] = (
                     {"task": row["task"], "target_alias": row["target_alias"], "models": models},
@@ -691,6 +739,7 @@ def create_app(run=None, evaluation=None, production=None, library=None, manager
                 "automatic_model": row["selection"]["model_alias"],
                 "selection_status": row["selection"]["status"],
                 "selection_flagged": bool(row["selection"].get("reasons")),
+                "ce_status": row.get("ce", {}).get("status"),
                 "queued": case_id in batch["queue"], "judge_status": target.get("judge", {}).get("status"),
                 "review_status": status, "review_model": model,
                 "target_error": detail.get("target_error"), "repairable": detail.get("repairable"),
@@ -764,19 +813,18 @@ def create_app(run=None, evaluation=None, production=None, library=None, manager
         _, row = get_case(batch_id, case_id)
         if alias not in row["models"]:
             raise HTTPException(404, "模型不存在")
-        base = row["models"][alias].get("label")
-        return {key: output_view(model.get("label"), base, row["task"]) for key, model in row["models"].items()}
+        labels, repaired = preview_labels(row)
+        return model_views(labels, repaired, labels[alias], row["task"])
 
     @app.get("/api/batches/{batch_id}/cases/{case_id}")
     def case_data(batch_id: str, case_id: str):
         batch, row = get_case(batch_id, case_id)
         detail = batch["details"].get(case_id, {})
         reference = detail.get("reference")
-        target_label = row["models"][row["target_alias"]].get("label")
-        views = {alias: output_view(model.get("label"), reference or target_label, row["task"])
-                 for alias, model in row["models"].items()}
-        baseline_views = ({alias: output_view(model.get("label"), target_label, row["task"])
-                           for alias, model in row["models"].items()} if reference else views)
+        labels, repaired = preview_labels(row)
+        target_label = labels[row["target_alias"]]
+        baseline_views = model_views(labels, repaired, target_label, row["task"])
+        views = model_views(labels, repaired, reference, row["task"]) if reference else baseline_views
         has_page = bool(row.get("page_image") and Path(row["page_image"]).is_file())
         database = batch["path"] / "review.sqlite"
         with closing(decision_db(database)) as db:
@@ -801,6 +849,23 @@ def create_app(run=None, evaluation=None, production=None, library=None, manager
         if not field or not row.get(field) or not Path(row[field]).is_file():
             raise HTTPException(404, "原图不可用")
         return FileResponse(row[field], headers={"Cache-Control": "private, max-age=3600"})
+
+    @app.get("/api/batches/{batch_id}/cases/{case_id}/figures/{token}")
+    def case_figure(batch_id: str, case_id: str, token: str):
+        batch = original_batch(batch_id)
+        entry = batch["rows"].get(case_id)
+        if not entry:
+            raise HTTPException(404, "样本不存在")
+        with evidence_stream(batch) as stream:
+            row = evidence_row(stream, entry)
+        asset = row.get("table_images", {}).get(token)
+        if not asset:
+            raise HTTPException(404, "该表格没有此图片")
+        try:
+            data = figure_bytes(Path(row["image"]).parent, asset["sha256"])
+        except (KeyError, OSError, ValueError) as error:
+            raise HTTPException(404, "表格图片丢失或已更改") from error
+        return Response(data, media_type="image/png", headers={"Cache-Control": "private, max-age=3600"})
 
     @app.post("/api/batches/{batch_id}/cases/{case_id}/decision")
     def record_decision(batch_id: str, case_id: str, decision: Decision):
@@ -835,20 +900,21 @@ def create_app(run=None, evaluation=None, production=None, library=None, manager
         def records():
             with evidence_stream(batch) as stream:
                 for entry in batch["rows"].values():
-                    result = selected_result(evidence_row(stream, entry))
+                    row = evidence_row(stream, entry)
+                    result = selected_result(row, include_images=False)
                     if final:
                         decision = overrides.get(entry["case_id"])
                         if decision:
                             if decision["status"] != "approved":
                                 continue
-                            result.update(label=decision["label"], model_alias=decision["model_alias"],
+                            result.update(label=markdown_label(entry["task"], decision["label"]), model_alias=decision["model_alias"],
                                           source=decision["source"], status="approved", margin=None,
                                           prob_yes=None, reasons=[])
                         elif result["model_alias"]:
                             result["source"] = "automatic"
                         else:
                             continue
-                    yield json_text(result) + "\n"
+                    yield json_text(result | rendered_table(row, result["label"])) + "\n"
 
         return StreamingResponse(records(),
                                  media_type="application/x-ndjson",

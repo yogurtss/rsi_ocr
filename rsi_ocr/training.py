@@ -6,7 +6,7 @@ import subprocess
 from pathlib import Path
 
 from .config import expand
-from .formats import table_cells, table_html, table_otsl
+from .formats import math_delimiters, table_cells, table_html, table_otsl
 from .mining import automatic_label, stored_selection
 from .reward import validate_weights
 from .store import digest, json_text, read_rows, write_rows
@@ -21,7 +21,7 @@ def paddle_sft_record(image, task, label):
     if task == "table":
         return sft_record(image, "Table Recognition:", table_otsl(table_cells(label)))
     if task == "text":
-        return sft_record(image, "OCR:", label)
+        return sft_record(image, "OCR:", math_delimiters(label))
     raise ValueError(f"unsupported PaddleOCR-VL task: {task}")
 
 
@@ -74,7 +74,7 @@ def write_training(config, evidence_path, evidence, reviews, output, *, reviewed
         label = review["label"].strip()
         if not label:
             raise ValueError(f"approved label is empty: {case_id}")
-        solution = table_html(table_cells(label)) if task == "table" else label
+        solution = table_html(table_cells(label)) if task == "table" else math_delimiters(label)
         answer = table_otsl(table_cells(solution)) if spec["format"] == "otsl" else solution
         content_key = task, row["image_sha256"]
         if content_key in seen:
@@ -96,7 +96,8 @@ def write_training(config, evidence_path, evidence, reviews, output, *, reviewed
     write_rows(output / "training_manifest.jsonl", (
         {"case_id": row["case_id"], "image_sha256": row["image_sha256"], "image": image, "split": split,
          "doc_id": row["doc_id"], "page_id": row.get("page_id"), "region_id": row.get("region_id"),
-         "task": row["task"], "source": review["source"], "model_alias": review.get("model_alias"), "label": solution}
+         "task": row["task"], "source": review["source"], "model_alias": review.get("model_alias"), "label": solution,
+         **({"table_images": row["table_images"]} if row.get("table_images") else {})}
         for split, rows in grouped.items() for row, review, image, _, _, solution in rows
     ))
     return {split: len(rows) for split, rows in grouped.items()}

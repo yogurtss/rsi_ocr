@@ -6,7 +6,7 @@ const esc = (value) => String(value ?? "").replace(/[&<>"']/g, character => ({
 }[character]));
 const names = {paddle: "PaddleOCR‑VL", oxr: "OXR‑1.0", ovis: "OvisOCR3", jev: "Jev"};
 const tasks = {text: "文字", table: "表格"};
-const selectionReasons = {low_score: "最高分偏低", close_scores: "不同转录的分数接近",
+const selectionReasons = {table_image_incomplete: "没有候选完整保留格内图片", low_score: "最高分偏低", close_scores: "不同转录的分数接近",
   partial_scores: "部分候选评分失败", judge_disabled: "Jev 已关闭",
   disagree_without_judge_support: "各候选转录两两分歧，Jev 均为低分或预检拒绝",
   no_valid_output: "没有有效转录", no_scored_output: "Jev 未返回可用分数",
@@ -14,6 +14,7 @@ const selectionReasons = {low_score: "最高分偏低", close_scores: "不同转
   policy_tiebreak: "支持数并列，按配置顺序选择", sole_candidate: "仅有一份可选转录"};
 const statuses = {pending: "未复核", approved: "已采用", rejected: "已排除", needs_check: "待核查"};
 const reasons = {
+  table_image_incomplete: "表格图片编号缺失或重复",
   low_target_judge: "Paddle 分数低", teacher_disagreement: "模型输出分歧",
   better_judged_candidate: "候选分数更高", numeric_conflict: "数字冲突",
   judge_precheck_reject: "评分预检未通过", empty: "Paddle 输出为空", format_invalid: "Paddle 格式无效",
@@ -117,6 +118,7 @@ function renderQueue() {
     const title = row.doc_id.split("/").pop();
     const status = row.review_status === "approved" && row.review_model ? nameOf(row.review_model) + " · 已采用" :
       row.review_status !== "pending" ? statuses[row.review_status] :
+      row.ce_status === "accepted" ? "CE–Jev 已出标" :
       row.selection_status === "selected" ? nameOf(row.automatic_model) + " · 自动选定" : row.selection_status === "needs_choice" ? "待人工选模" : "无有效转录";
     return `<button class="queue-item ${selected ? "selected" : ""}" data-case="${esc(row.case_id)}"
       aria-current="${selected}" title="${esc(row.doc_id)} · ${esc(row.region_id)}">
@@ -151,15 +153,20 @@ function filterQueue() {
   const gold = q("#gold").value;
   const filterCount = [state.level, state.task, status, reason, judge, gold].filter(value => value !== "all").length;
   q("#filter-count").textContent = filterCount ? " · " + filterCount : "";
-  const scopeCounts = {auto_hard: 0, needs_choice: 0};
+  const scopeCounts = {auto_hard: 0, needs_choice: 0, passed: 0, ce_accepted: 0};
   state.rows = state.data.rows.filter(row => {
     const autoHard = row.hard_case && row.selection_status === "selected" && row.review_status === "pending";
     const needsChoice = row.selection_status === "needs_choice" && row.review_status === "pending";
+    const passed = difficultyOf(row) === "easy" && row.valid_target;
+    const ceAccepted = row.ce_status === "accepted";
     if (autoHard) scopeCounts.auto_hard++;
     if (needsChoice) scopeCounts.needs_choice++;
+    if (passed) scopeCounts.passed++;
+    if (ceAccepted) scopeCounts.ce_accepted++;
     return (
     (state.level === "all" || difficultyOf(row) === state.level) &&
     (scope === "all" || (scope === "queue" && row.queued) || (scope === "audit" && row.audit_sample)
+      || (scope === "passed" && passed) || (scope === "ce_accepted" && ceAccepted)
       || (scope === "auto_hard" && autoHard) || (scope === "needs_choice" && needsChoice)
       || (scope === "selection_check" && row.selection_flagged)
       || (scope === "outside" && !row.queued))
@@ -174,6 +181,10 @@ function filterQueue() {
   });
   q('#scope option[value="auto_hard"]').textContent = `已自动选定的难例（${scopeCounts.auto_hard}）`;
   q('#scope option[value="needs_choice"]').textContent = `待人工选模（${scopeCounts.needs_choice}）`;
+  q('#scope option[value="passed"]').textContent = `Paddle 通过当前筛选（${scopeCounts.passed}）`;
+  const ceOption = q('#scope option[value="ce_accepted"]');
+  ceOption.hidden = state.data.active_thresholds.filter_mode !== "ce";
+  ceOption.textContent = `CE–Jev 已出标（${scopeCounts.ce_accepted}）`;
   q("#difficulty").innerHTML = Object.entries(difficultyLabels).map(([key,label]) =>
     `<button data-level="${key}" aria-pressed="${state.level === key}">${label} ${state.data.rows.filter(r => key === "all" || difficultyOf(r) === key).length}</button>`).join("");
   q("#bulk").hidden = state.level !== "easy";
@@ -318,10 +329,11 @@ async function selectCase(id, {reveal = false} = {}) {
     if (request !== state.request) return;
     state.case = data;
     const reviewedModel = data.decision?.model_alias;
+    const repaired = Object.keys(data.models).find(alias => data.baseline_views[alias]?.repaired);
     state.compare = reviewedModel && Object.hasOwn(data.models, reviewedModel)
-      ? reviewedModel : data.selection.model_alias || "";
-    const first = Object.keys(data.models).find(k=>data.models[k].label);
-    if (!data.models[data.target_alias].label && first) await fetchComparison(data,first);
+      ? reviewedModel : data.ce?.model_alias || data.selection.model_alias || repaired || "";
+    const first = Object.keys(data.models).find(alias => hasPreview(data, alias));
+    if (!hasPreview(data, data.target_alias) && first) await fetchComparison(data, first);
     if (request !== state.request) return;
     renderCase();
     const list = q("#queue-list");
@@ -348,8 +360,15 @@ function reasonBadge(key) {
   return `<span class="reason-chip ${key === "numeric_conflict" ? "numeric" : ""}">${esc(reasons[key] || key)}</span>`;
 }
 
+function hasPreview(row, alias) {
+  return Boolean(row.models[alias]?.label || row.baseline_views[alias]?.repaired);
+}
+
 function modelVerdict(alias, row) {
   const model = row.models[alias];
+  if (row.baseline_views[alias]?.repaired) {
+    return '<span class="model-verdict">PaddleX 转换后可预览</span>';
+  }
   const metric = row.metrics[alias];
   const recommended = Boolean(model.label && row.proposals.some(
     proposal => proposal.recommended && proposal.label === model.label));
@@ -364,8 +383,18 @@ function sheetWidth(view) {
   return (view?.rows || []).reduce((n,row)=>row.reduce((m,c)=>Math.max(m,c.col+c.width),n),0);
 }
 
+function cellContent(cell) {
+  const figures = state.case?.table_images;
+  if (!figures) return esc(cell.text);
+  return cell.text.split(/(\[F[0-9]+\])/g).map(part => {
+    if (!Object.hasOwn(figures, part)) return esc(part);
+    const url = casePath() + "/figures/" + encodeURIComponent(part);
+    return `<img class="cell-figure" src="${esc(url)}" alt="表格图片 ${esc(part)}">`;
+  }).join("");
+}
+
 // Crop spans at the viewport edges, including cells anchored above or left of it.
-function tableOutput(view, highlight, top=0, left=0, height=6, width=6, selected=null) {
+function tableOutput(view, highlight, top=0, left=0, height=Infinity, width=Infinity, selected=null) {
   const bottom = Math.min(view.rows.length,top+height), right = Math.min(sheetWidth(view),left+width);
   if (top>=bottom || left>=right) return '<p class="output-empty">此结果在该范围内没有单元格</p>';
   const lines = Array.from({length:bottom-top},()=>[]);
@@ -375,7 +404,7 @@ function tableOutput(view, highlight, top=0, left=0, height=6, width=6, selected
       const start = Math.max(r,top), col = Math.max(cell.col,left);
       const active = selected && selected.r>=r && selected.r<r+cell.height && selected.c>=cell.col && selected.c<cell.col+cell.width;
       lines[start-top].push([col,`<td data-row="${r}" data-col="${cell.col}" colspan="${Math.min(right,cell.col+cell.width)-col}"
-        rowspan="${Math.min(bottom,r+cell.height)-start}" class="${highlight && cell.changed ? "changed" : ""} ${active?"cell-selected":""}">${esc(cell.text)}</td>`]);
+        rowspan="${Math.min(bottom,r+cell.height)-start}" class="${highlight && cell.changed ? "changed" : ""} ${active?"cell-selected":""}">${cellContent(cell)}</td>`]);
     }
   }
   return '<table class="ocr-table sheet"><thead><tr><th scope="col">行 / 列</th>'
@@ -384,8 +413,8 @@ function tableOutput(view, highlight, top=0, left=0, height=6, width=6, selected
 }
 
 function output(label, view, highlight) {
-  if (!label) return '<p class="output-empty">无有效转录</p>';
   if (view?.rows) return tableOutput(view, highlight);
+  if (!label) return '<p class="output-empty">无有效转录</p>';
   if (!highlight || !view?.parts) return `<div class="ocr-text">${esc(label)}</div>`;
   return '<div class="ocr-text">' + view.parts.map(([kind, text]) => {
     if (kind === "insert") return `<mark>${esc(text)}</mark>`;
@@ -432,6 +461,7 @@ function resultCard(row, alias, view, highlight, onlyChanges = false, page = nul
   return `<section class="output-card"><h4>${esc(alias === "reference" ? "参考标注" : nameOf(alias))}${dimensions}<small>Jev ${number(row.models[alias].judge?.prob_yes)}</small></h4>
     <div class="output-scroll" tabindex="0">${body}</div>
     <div class="output-metrics">${modelVerdict(alias,row)}</div>
+    ${row.models[alias]?.image_token_errors?.length ? `<div class="output-metrics">图片编号缺失或重复 · ${esc(row.models[alias].image_token_errors.join("、"))}</div>` : ""}
     ${counts ? `<div class="output-metrics">合并格 ${counts.merged} · 当前结果差异格 ${counts.changed}</div>` : ""}
     ${metricLine(row.metrics[alias], view)}</section>`;
 }
@@ -475,8 +505,10 @@ function visibleModels(row, keys) {
   const picked = preferredModels?.filter(key => keys.includes(key));
   if (picked?.length) return keys.filter(key => picked.includes(key));
   const wide = row.task === "table" && Object.values(row.baseline_views || {}).some(view => sheetWidth(view) > 6);
-  return wide ? [row.models[row.target_alias]?.label ? row.target_alias :
-    keys.find(key => row.models[key].label) || keys[0]] : keys;
+  if (!wide) return keys;
+  const preview = keys.find(key => row.baseline_views[key]?.repaired)
+    || keys.find(key => hasPreview(row, key)) || keys[0];
+  return [preview];
 }
 
 let diffPage = 0, diffIdentity = "", showDiffList = false;
@@ -505,13 +537,13 @@ function renderDifferenceList(pair, row, visible, base, views) {
   const start = diffPage*differencesPerPage;
   function value(i,r,c) {
     const cell = indexes[i].get(r+","+c);
-    if (cell) return esc(cell.text) + (cell.width>1 || cell.height>1 ?
+    if (cell) return cellContent(cell) + (cell.width>1 || cell.height>1 ?
       ` <small>合并 ${cell.height} 行 × ${cell.width} 列</small>` : "");
     const rows = sheets[i]?.rows || [];
     if (r < rows.length) {
       for (let y=r; y>=0; y--) {
         const cover = rows[y].find(x => y+x.height>r && x.col<=c && c<x.col+x.width);
-        if (cover) return `<small>合并自 R${y+1} C${cover.col+1}</small> ${esc(cover.text)}`;
+        if (cover) return `<small>合并自 R${y+1} C${cover.col+1}</small> ${cellContent(cover)}`;
       }
     }
     return '<small>缺失</small>';
@@ -574,14 +606,26 @@ function renderComparison() {
   let heading = "候选转录";
   if (alias && row.decision?.status === "approved" && alias === row.decision.model_alias) {
     heading = "人工已采用";
+  } else if (alias && alias === row.ce?.model_alias) {
+    heading = "CE–Jev 参考标签";
+  } else if (row.baseline_views[alias]?.repaired) {
+    heading = "PaddleX 表格转换预览";
   } else if (alias && !row.decision && alias === automatic) {
     heading = "自动选定的转录";
   }
   q("#selection-heading").textContent = heading;
   q("#selection-model").textContent = alias ? nameOf(alias) : "";
   const details = [];
+  if (alias && alias === row.ce?.model_alias) {
+    const ce = row.ce;
+    details.push(ce.prob_yes == null ? "参考转录缺少 Jev 分数" : "参考转录 Jev " + number(ce.prob_yes));
+    if (ce.judge_gain != null) details.push(`相对 Paddle ${ce.judge_gain > 0 ? "+" : ""}${number(ce.judge_gain)}`);
+  }
+  if (row.baseline_views[alias]?.repaired) details.push("已转换原始 OTSL · 仅供预览");
+  if (model.note_cell_repair) details.push(`已按原图边框还原表注 · 跨 ${model.note_cell_repair.colspan} 列`);
   if (alias && alias !== automatic) details.push(automatic ? "自动择优 · " + nameOf(automatic) : "无自动择优结果");
   if (selection.prob_yes != null) details.push("自动择优分 " + number(selection.prob_yes));
+  if (model.image_token_errors?.length) details.push("图片编号缺失或重复 · " + model.image_token_errors.join("、"));
   if (selection.margin != null) details.push("领先 " + number(selection.margin));
   if (selection.reasons.length) details.push("择优依据 · " + selection.reasons.map(key => selectionReasons[key] || key).join("、"));
   q("#selection-detail").textContent = details.join("　");
@@ -593,6 +637,7 @@ function renderComparison() {
   if (row.task === "table") {
     q("#selection-table").hidden = !preview?.rows;
     q("#selection-table").textContent = `查看完整表格 · ${preview?.rows?.length || 0} 行 × ${sheetWidth(preview)} 列`;
+    q("#open-table").disabled = !Object.values(row.baseline_views).some(view => view.rows);
   }
   const base = q("#compare-with").value;
   const views = comparisonViews(row, base);
@@ -668,7 +713,7 @@ function renderCase() {
   const decision = row.decision;
   const stateLabel = decision?.status || "pending";
   const reviewStatus = decision?.status === "approved" ? "人工已采用" : decision ? statuses[stateLabel] : "未人工复核";
-  const suggested = decision ? null : row.selection.model_alias;
+  const suggested = decision ? null : row.ce?.model_alias || row.selection.model_alias;
   const candidates = Object.keys(row.models).filter(key => row.models[key].label);
   if (suggested && candidates.includes(suggested)) {
     candidates.splice(candidates.indexOf(suggested), 1);
@@ -682,7 +727,9 @@ function renderCase() {
     <div class="case-header">
       <div class="case-heading">
         <div class="case-eyebrow"><span class="task-chip">${esc(tasks[row.task])}</span>
-          <span class="case-status ${esc(stateLabel)}">${esc(decision ? reviewStatus : row.selection.model_alias ? "已自动选定" : row.selection.status === "needs_choice" ? "待人工选模" : "无有效转录")}</span>
+          <span class="case-status ${esc(stateLabel)}">${esc(decision ? reviewStatus : row.ce?.status === "accepted" ? "CE–Jev 已出标" :
+            row.selection.model_alias ? "已自动选定" : row.selection.status === "needs_choice" ? "待人工选模" :
+            Object.values(row.baseline_views).some(view => view.repaired) ? "表格可预览" : "无有效转录")}</span>
           ${listed?.target_error ? '<span class="case-status incorrect">Paddle 有误</span>' : ""}
           ${listed?.repairable ? '<span class="case-status correct">有正确替代</span>' : ""}</div>
         <h2 title="${esc(row.doc_id)}">${esc(row.doc_id.split("/").pop())}</h2>
@@ -707,7 +754,7 @@ function renderCase() {
         <section class="panel selection-pane">
           <header class="panel-heading"><h3 id="selection-heading"></h3><span id="selection-model"></span>
             ${row.task === "table" ? '<button type="button" id="selection-table" data-open-sheet></button>' : ""}</header>
-          <div class="output-scroll" id="selection-output" tabindex="0"></div>
+          <div class="output-scroll" id="selection-output" data-task="${esc(row.task)}" tabindex="0"></div>
           <p class="selection-detail" id="selection-detail"></p>
           ${referenceVerdict(row.selection_gt)}
         </section>
@@ -716,7 +763,7 @@ function renderCase() {
         <summary>模型转录对照</summary>
         <section class="comparison">
           <div class="diff-controls">
-            <label>差异基准<select id="compare-with">${Object.keys(row.models).filter(k=>row.models[k].label).map(k=>`<option value="${esc(k)}" ${k===row.target_alias?"selected":""}>${esc(nameOf(k))}</option>`).join("")}${row.reference?'<option value="reference">参考标注</option>':""}</select></label>
+            <label>差异基准<select id="compare-with">${Object.keys(row.models).filter(k=>hasPreview(row,k)).map(k=>`<option value="${esc(k)}" ${k===row.target_alias?"selected":""}>${esc(nameOf(k))}</option>`).join("")}${row.reference?'<option value="reference">参考标注</option>':""}</select></label>
             ${row.task === "text" ? '<label><input id="only-changes" type="checkbox">仅看分歧</label>' : ""}
             ${row.task === "table" ? '<label><input id="diff-mode" type="checkbox">只看差异格</label>' : ""}
             <label><input id="difference" type="checkbox" checked>高亮差异</label>
@@ -832,14 +879,21 @@ function updateTableDialog() {
 }
 
 function showLargeTable() {
+  const row = state.case;
+  const available = Object.keys(row.models).filter(alias => row.baseline_views[alias]?.rows);
   const select = q("#table-model");
-  select.replaceChildren(new Option("选择转录", ""), ...Object.keys(state.case.models).filter(alias => state.case.models[alias].label).map(alias => new Option(nameOf(alias), alias)));
+  if (!available.length) return;
+  select.replaceChildren(new Option("选择转录", ""), ...available.map(alias => new Option(nameOf(alias), alias)));
   select.options[0].disabled = true;
+  if (!available.includes(state.compare)) {
+    state.compare = available[0];
+    renderComparison();
+  }
   select.value = state.compare;
   const base = q("#table-base");
-  base.replaceChildren(...Object.keys(state.case.models).map(alias=>new Option(nameOf(alias),alias)));
-  if (state.case.reference) base.add(new Option("参考标注","reference"));
-  base.value = state.case.reference ? "reference" : Object.keys(state.case.models).find(k=>k!==state.compare && state.case.models[k].label) || state.compare;
+  base.replaceChildren(...available.map(alias=>new Option(nameOf(alias),alias)));
+  if (row.reference_view?.rows) base.add(new Option("参考标注","reference"));
+  base.value = row.reference_view?.rows ? "reference" : available.find(alias => alias !== state.compare) || state.compare;
   q("#table-feedback").textContent = "";
   q("#table-layout").value = innerWidth < 760 ? "single" : "pair";
   renderTablePair();
@@ -1438,7 +1492,7 @@ function paintSheet() {
       if(cell) anchor=n;
     }
     const location=cell && (cell.width>1 || cell.height>1) ? ` · 合并 ${cell.height}×${cell.width}（起点 ${anchor+1}, ${cell.col+1}）`:"";
-    return `<div><b>${esc(title(i?s.alias:s.base))}${location}</b><p>${cell ? esc(cell.text || "（空白）") : "（无对应单元格）"}</p></div>`;
+    return `<div><b>${esc(title(i?s.alias:s.base))}${location}</b><p>${cell ? (cell.text ? cellContent(cell) : "（空白）") : "（无对应单元格）"}</p></div>`;
   }).join("");
   content.querySelectorAll(".cell-selected").forEach(cell=>{
     const pane=cell.closest(".output-scroll"), rect=cell.getBoundingClientRect(), box=pane.getBoundingClientRect();

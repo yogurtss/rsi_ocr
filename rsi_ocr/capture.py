@@ -19,6 +19,7 @@ from .config import expand
 from .importer import InputChangedError, RenderPlan
 from .service import Service, ServiceError, chat_result
 from .store import atomic_output, digest, json_text, previous_batch, read_rows, write_rows
+from .table_images import figure_bytes, save_figure
 
 
 def locate_crops(image, boxes, root, rows):
@@ -39,6 +40,8 @@ def locate_crops(image, boxes, root, rows):
         if box[0] < box[2] and box[1] < box[3]:
             positions[pixels(page.crop(box))].add(box)
     for row in rows:
+        if row.get("bbox") is not None:
+            continue
         with Image.open(root / row["image"]) as crop:
             matches = positions.get(pixels(crop.convert("RGB")), ())
         if len(matches) == 1:
@@ -55,8 +58,9 @@ class Recorder:
         self.rows = []
         self.page = None
         self.request_times = []
+        self.table_regions = {}
 
-    def reserve(self, payload):
+    def reserve(self, payload, table_key=None):
         message = next(item for item in payload["messages"] if item["role"] == "user")
         content = message["content"]
         prompt = next(part["text"] for part in content if part["type"] == "text").strip()
@@ -82,11 +86,13 @@ class Recorder:
                     "parameters": {key: value for key, value in payload.items() if key not in {"model", "messages"}},
                 },
             }
+            if task == "table" and table_key is not None:
+                row.update(self.table_regions[table_key])
             self.rows.append(row)
         return row
 
-    def forward(self, resource, payload):
-        row = self.reserve(payload) if resource == "/chat/completions" else None
+    def forward(self, resource, payload, table_key=None):
+        row = self.reserve(payload, table_key) if resource == "/chat/completions" else None
         started = monotonic()
         try:
             result = self.service.request(resource, payload)
@@ -123,7 +129,8 @@ class Recorder:
 
             def forward(self):
                 payload = json.loads(self.rfile.read(int(self.headers["Content-Length"]))) if self.command == "POST" else None
-                status, result = recorder.forward(self.path.removeprefix("/v1"), payload)
+                status, result = recorder.forward(self.path.removeprefix("/v1"), payload,
+                                                  self.headers.get("X-GlyphStack-Table"))
                 body = json_text(result).encode()
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
@@ -142,6 +149,51 @@ class Recorder:
             finally:
                 server.shutdown()
                 thread.join()
+
+
+@contextmanager
+def record_table_images(inner, recorder, *, original_geometry):
+    """Carry PaddleX's actual figure map through concurrent requests to the local recorder."""
+    predictor = getattr(inner, "vl_rec_model", None)
+    collect = getattr(inner, "_paddleocr_vl_collect_page_vlm_entries_core", None)
+    build = getattr(predictor, "_doc_vlm_genai_build_request_specs", None)
+    if collect is None or build is None:
+        yield False
+        return
+
+    def collect_regions(page_idx, blocks_for_img, imgs_in_doc_for_img, layout_prep_cfg):
+        result = collect(page_idx, blocks_for_img, imgs_in_doc_for_img, layout_prep_cfg)
+        figures = {item["path"]: item for item in imgs_in_doc_for_img}
+        for _, index, crop, _, _, token_map in result[0]:
+            if token_map:
+                assets = {token: {"source": path,
+                                  "sha256": save_figure(recorder.root / "crops", figures[path]["img"])}
+                          for token, path in token_map.items()}
+                region = {"table_images": assets}
+                if original_geometry:
+                    region.update(bbox=list(map(int, blocks_for_img[index]["box"])), bbox_source="paddle_table_layout")
+                recorder.table_regions[str(id(crop))] = region
+        return result
+
+    def build_requests(client, data, *args, **kwargs):
+        specs = build(client, data, *args, **kwargs)
+        for item, (_, options) in zip(data, specs, strict=True):
+            key = str(id(item["image"]))
+            if key in recorder.table_regions:
+                options.setdefault("extra_headers", {})["X-GlyphStack-Table"] = key
+        return specs
+
+    inner._paddleocr_vl_collect_page_vlm_entries_core = collect_regions
+    predictor._doc_vlm_genai_build_request_specs = build_requests
+    try:
+        yield True
+        attached = {id(row["table_images"]) for row in recorder.rows if "table_images" in row}
+        if any(id(region["table_images"]) not in attached for region in recorder.table_regions.values()):
+            raise RuntimeError("未能将表内图片关联到 Paddle 表格请求，请检查 PaddleX 版本及表格识别提示词")
+    finally:
+        inner._paddleocr_vl_collect_page_vlm_entries_core = collect
+        predictor._doc_vlm_genai_build_request_specs = build
+        recorder.table_regions.clear()
 
 
 @contextmanager
@@ -196,6 +248,15 @@ def restore_page(source, destination, image):
             with atomic_output(new_crop) as temporary:
                 temporary.write_bytes(data)
         row["page_image"] = str(image)
+        for asset in row.get("table_images", {}).values():
+            key = asset["sha256"]
+            try:
+                data = figure_bytes(source.parent.parent / "crops", key)
+            except (OSError, ValueError):
+                return False
+            target = destination.parent.parent / "crops" / (key + ".png")
+            with atomic_output(target) as temporary:
+                temporary.write_bytes(data)
     write_rows(destination, rows)
     return True
 
@@ -208,7 +269,7 @@ def capture_plan(config, manifest, root, check_cancelled=None, *, records=None):
         manifest = render.manifest
     target = config["models"][config["mining"]["target"]]
     options = config["capture"]
-    identity = [expand(target["base_url"]), target["model"], target["revision"], target["tasks"], "layout-bbox-v1"]
+    identity = [expand(target["base_url"]), target["model"], target["revision"], target["tasks"], "table-images-v1"]
     previous = previous_batch(root.parent)
 
     def shard_paths(directory, page, page_image, image_hash):
@@ -234,6 +295,13 @@ def capture_plan(config, manifest, root, check_cancelled=None, *, records=None):
         if legacy.is_file() and not shard.is_file():
             shard = legacy
         cached = shard.is_file()
+        if cached:
+            try:
+                for row in read_rows(shard):
+                    for asset in row.get("table_images", {}).values():
+                        figure_bytes(root / "crops", asset["sha256"])
+            except (OSError, ValueError, KeyError):
+                cached = False
         if not cached and previous and image.is_relative_to(root.parent):
             old_image = previous / image.relative_to(root.parent)
             for old in shard_paths(previous / "capture", page, old_image, image_hash):
@@ -524,11 +592,18 @@ def capture_pages(config, manifest, root, progress=None, report_device=None, pla
             predict["use_queues"] = False
 
         received_page = False
-        with context:
+        original_geometry = not (getattr(inner, "use_doc_preprocessor", False) or
+                                 predict.get("use_doc_orientation_classify") or predict.get("use_doc_unwarping"))
+        with context, record_table_images(inner, recorder, original_geometry=original_geometry) as observed:
             for result in pipeline.predict_iter(source, **predict):
                 if "error" in result:
                     raise RuntimeError(str(result["error"]))
                 received_page = True
+                if not observed and result.get("imgs_in_doc") and any(
+                    getattr(block, "label", None) == "table" and "<img " in block.content
+                    for block in result.get("parsing_res_list", [])
+                ):
+                    raise RuntimeError("当前 PaddleX 未提供表内图片采集接口，请使用项目验证的 PaddleX 3.7.2")
                 boxes = result.get("layout_det_res", {}).get("boxes", [])
                 if boxes:
                     locate_crops(entry.image, boxes, root, recorder.rows)
